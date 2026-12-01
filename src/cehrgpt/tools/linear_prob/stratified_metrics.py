@@ -28,11 +28,14 @@ from cehrgpt.tools.bootstrap_ci import (
 
 TIME_COLUMN = "prediction_time"
 AGE_GROUP = "age_group"
-# The concept_name of the gender and race concepts in the OMOP vocabulary
+# The concept_name of the concepts of the OMOP Gender vocabulary and of the top-level ones of the Race vocabulary
 CONCEPT_NAMES = {
     0: "No matching concept",
     8507: "MALE",
+    8521: "OTHER",
     8532: "FEMALE",
+    8551: "UNKNOWN",
+    8570: "AMBIGUOUS",
     8515: "Asian",
     8516: "Black or African American",
     8522: "Other Race",
@@ -40,6 +43,7 @@ CONCEPT_NAMES = {
     8552: "Unknown",
     8557: "Native Hawaiian or Other Pacific Islander",
     8657: "American Indian or Alaska Native",
+    9178: "Non-white",
 }
 
 
