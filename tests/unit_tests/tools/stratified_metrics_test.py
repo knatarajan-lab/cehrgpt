@@ -5,7 +5,6 @@ import polars as pl
 
 from cehrgpt.tools.linear_prob.stratified_metrics import (
     add_age_group,
-    add_concept_names,
     join_demographics,
     stratified_metrics,
 )
@@ -33,18 +32,17 @@ class TestStratifiedMetrics(unittest.TestCase):
             }
         )
         df = add_age_group(join_demographics(predictions, demographics), "age_at_index", [18, 45, 65])
-        df = add_concept_names(df, ["gender_concept_id"])
         self.assertEqual(len(df), len(predictions))
         self.assertEqual(df["age_group"].to_list(), ["18-44", "45-64", "0-17", "45-64", "65+", None])
 
         result = stratified_metrics(df, ["age_group", "gender_concept_id"], n_boot=20, n_jobs=1)
         self.assertEqual(result["age_group"]["45-64"], {"n_labels": 2, "n_patients": 2, "prevalence": 0.0})
-        self.assertEqual(list(result["gender_concept_id"]), ["FEMALE", "MALE"])
-        # MALE (8507): labels 1, 0, 1 with scores 0.9, 0.2, 0.8, which rank every positive above the negative
-        self.assertEqual(result["gender_concept_id"]["MALE"]["roc_auc"], 1.0)
-        # FEMALE (8532): label 1 scored 0.4 and label 0 scored 0.6
-        self.assertEqual(result["gender_concept_id"]["FEMALE"]["roc_auc"], 0.0)
-        self.assertEqual(result["gender_concept_id"]["MALE"]["n_patients"], 2)
+        self.assertEqual(list(result["gender_concept_id"]), ["8507", "8532"])
+        # 8507: labels 1, 0, 1 with scores 0.9, 0.2, 0.8, which rank every positive above the negative
+        self.assertEqual(result["gender_concept_id"]["8507"]["roc_auc"], 1.0)
+        # 8532: label 1 scored 0.4 and label 0 scored 0.6
+        self.assertEqual(result["gender_concept_id"]["8532"]["roc_auc"], 0.0)
+        self.assertEqual(result["gender_concept_id"]["8507"]["n_patients"], 2)
 
 
 if __name__ == "__main__":
