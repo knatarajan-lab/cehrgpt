@@ -4,6 +4,7 @@ ROC-AUC and PR-AUC of saved predictions by age group, gender and race, with pati
 The demographics can be any parquet files with subject_id (or person_id) and the columns to stratify by, e.g. the
 test features of a linear probing run. They are matched to the predictions by subject_id and prediction_time, or by
 subject_id alone when they have no prediction_time (one row per patient). A column they do not have is skipped.
+The gender and race groups are named by their OMOP concept_name, or the concept id when it is not a known one.
 
 Usage:
     python -m cehrgpt.tools.linear_prob.stratified_metrics \
@@ -27,6 +28,19 @@ from cehrgpt.tools.bootstrap_ci import (
 
 TIME_COLUMN = "prediction_time"
 AGE_GROUP = "age_group"
+# The concept_name of the gender and race concepts in the OMOP vocabulary
+CONCEPT_NAMES = {
+    0: "No matching concept",
+    8507: "MALE",
+    8532: "FEMALE",
+    8515: "Asian",
+    8516: "Black or African American",
+    8522: "Other Race",
+    8527: "White",
+    8552: "Unknown",
+    8557: "Native Hawaiian or Other Pacific Islander",
+    8657: "American Indian or Alaska Native",
+}
 
 
 def parquet_files(paths: Sequence[str]) -> List[str]:
@@ -49,6 +63,15 @@ def add_age_group(df: pl.DataFrame, age_column: str, age_bins: Sequence[int]) ->
     labels = [f"{low}-{high - 1}" for low, high in zip(bins, bins[1:])] + [f"{bins[-1]}+"]
     return df.with_columns(
         pl.col(age_column).cut(age_bins, labels=labels, left_closed=True).cast(pl.String).alias(AGE_GROUP)
+    )
+
+
+def add_concept_names(df: pl.DataFrame, columns: Sequence[str]) -> pl.DataFrame:
+    """Replace the concept ids in columns with their names; an id that is not in CONCEPT_NAMES stays as it is."""
+    return df.with_columns(
+        pl.col(column).replace_strict(CONCEPT_NAMES, default=pl.col(column).cast(pl.String), return_dtype=pl.String)
+        for column in columns
+        if df[column].dtype.is_integer()
     )
 
 
@@ -104,13 +127,15 @@ def main(args) -> Dict[str, Any]:
     if args.age_column in columns:
         df = add_age_group(df, args.age_column, args.age_bins)
         columns[columns.index(args.age_column)] = AGE_GROUP
+    df = add_concept_names(df, [c for c in columns if c != AGE_GROUP])
     options = ("n_boot", "alpha", "pr_auc", "plus_minus", "n_jobs", "seed")
     result = stratified_metrics(df, columns, **{option: getattr(args, option) for option in options})
     for column, groups in result.items():
         print(f"{column} ({df[column].null_count():,} predictions without it)")
         for value, stats in groups.items():
             aucs = f"ROC-AUC {stats['roc_auc_text']}  PR-AUC {stats['pr_auc_text']}" if "roc_auc" in stats else ""
-            print(f"  {value}: n={stats['n_labels']:,} patients={stats['n_patients']:,} {aucs}")
+            counts = f"n={stats['n_labels']:,} patients={stats['n_patients']:,} prevalence={stats['prevalence']:.1%}"
+            print(f"  {value}: {counts} {aucs}")
 
     output_file = Path(args.output_file or Path(args.predictions[0]).parent / "stratified_metrics.json")
     output_file.parent.mkdir(parents=True, exist_ok=True)
