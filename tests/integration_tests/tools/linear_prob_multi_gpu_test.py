@@ -1,6 +1,7 @@
 import glob
 import json
 import os
+import pickle
 import shutil
 import sys
 import tempfile
@@ -15,6 +16,8 @@ os.environ["WANDB_MODE"] = "disabled"
 os.environ["USE_TF"] = "0"
 
 from datasets import DatasetDict, load_from_disk
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
 
 from cehrgpt.models.pretrained_embeddings import (
     PRETRAINED_EMBEDDING_CONCEPT_FILE_NAME,
@@ -23,6 +26,7 @@ from cehrgpt.models.pretrained_embeddings import (
 from cehrgpt.runners.hf_cehrgpt_pretrain_runner import main as train_main
 from cehrgpt.explainability import cohort_runner
 from cehrgpt.explainability import compute_attention_rollout as rollout
+from cehrgpt.explainability import compute_gradient_attribution as gradient
 from cehrgpt.tools.linear_prob import compute_cehrgpt_features as cf
 from cehrgpt.tools.linear_prob.feature_io import read_feature_info
 
@@ -256,6 +260,49 @@ class LinearProbMultiWorkerIntegrationTest(unittest.TestCase):
             self.assertFalse(concepts["concept_id"].astype(str).str.fullmatch(r"\d{1,3}").all())
         # A patient longer than --max_position_embeddings is not cut there
         self.assertGreater(max(num_tokens), 64)
+
+    def test_gradient_attribution_is_the_same_with_sample_packing(self):
+        # A probe of random weights: the attributions only have to agree between the two runs.
+        # The eager attention of the test model takes no row longer than its 128 positions
+        probe_dir = Path(self.temp_dir) / "probe"
+        probe_dir.mkdir()
+        features, labels = np.random.default_rng(0).normal(size=(40, 96)), np.arange(40) % 2
+        scaler = StandardScaler().fit(features)
+        with open(probe_dir / "feature_processor.pickle", "wb") as f:
+            pickle.dump({"feature_scaler": scaler}, f)
+        with open(probe_dir / "model.pickle", "wb") as f:
+            pickle.dump(LogisticRegression().fit(scaler.transform(features), labels), f)
+
+        samples = {}
+        for name, packing in (("one_a_row", []), ("packed", ["--sample_packing", "--max_tokens_per_batch", "128"])):
+            output_dir = os.path.join(self.temp_dir, "gradient_" + name)
+            argv = self.base_argv + ["--output_dir", output_dir, "--gradient_attribution_probe_dir", str(probe_dir)]
+            with mock.patch.object(sys, "argv", argv + packing), mock.patch.object(
+                cohort_runner,
+                "_load_or_create_prepared_dataset",
+                lambda *a, **k: (self.processed, a[-1], self.model_folder, None),
+            ):
+                gradient.main()
+            files = glob.glob(os.path.join(output_dir, "gradient_attribution_global", "*", "*.parquet"))
+            samples[name] = (
+                pd.concat([pd.read_parquet(f) for f in files])
+                .sort_values(["subject_id", "prediction_time_posix"])
+                .reset_index(drop=True)
+            )
+        # Several patients were in a row of the packed run
+        self.assertLess(len(files), len(samples["packed"]))
+        self.assertEqual(len(samples["packed"]), len(samples["one_a_row"]))
+        for column in ("attribution", "importance", "baseline_importance", "concept_ids"):
+            for packed, one_a_row in zip(samples["packed"][column], samples["one_a_row"][column]):
+                if column == "concept_ids":
+                    self.assertEqual(list(packed), list(one_a_row))
+                else:
+                    np.testing.assert_allclose(packed, one_a_row, atol=1e-4, err_msg=column)
+        np.testing.assert_allclose(
+            samples["packed"]["predicted_boolean_probability"],
+            samples["one_a_row"]["predicted_boolean_probability"],
+            atol=1e-4,
+        )
 
 
 if __name__ == "__main__":

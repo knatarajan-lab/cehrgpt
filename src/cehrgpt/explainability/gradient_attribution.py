@@ -33,7 +33,8 @@ def input_x_gradient(
     """
     (batch, T) attribution of every input token to the logit of the probe, and the (batch,) probability.
 
-    A row holds one patient. The embedding of a token is the one of its concept and value together.
+    The probability is of every patient: a row holds one, a row of sample packing several. The embedding of a token
+    is the one of its concept and value together.
     """
     captured = []
     # The dropout is the first layer after the input embeddings, and does nothing in eval
@@ -44,12 +45,12 @@ def input_x_gradient(
     finally:
         handle.remove()
     real = model_inputs["attention_mask"].bool()
-    rows = torch.arange(real.shape[0], device=real.device)
-    # The last token of the patient, where the features of the linear probing are taken
-    positions = real.shape[1] - 1 - real.flip(-1).int().argmax(dim=-1)
+    # The last token of every patient, where the features of the linear probing are taken
+    last = real.clone()
+    last[:, :-1] &= ~real[:, 1:]
     # As in feature extraction: a model without the probe module has its last decoder state as global features
     states = output.linear_prob_hidden_states if output.linear_prob_hidden_states is not None else output.hidden_states[-1]
-    features = states[rows, positions].float()
+    features = states[last].float()
     logits = features @ weight.to(features.device) + bias.to(features.device)
     embeddings = captured[0]
     (gradient,) = torch.autograd.grad(logits.sum(), embeddings)

@@ -11,6 +11,7 @@ import os
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -22,7 +23,8 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 from transformers.utils import logging
 
-from cehrgpt.data.hf_cehrgpt_dataset_collator import CehrGptDataCollator
+from cehrgpt.data.hf_cehrgpt_dataset_collator import CehrGptDataCollator, SamplePackingCehrGptDataCollator
+from cehrgpt.data.sample_packing_sampler import SamplePackingBatchSampler
 from cehrgpt.gpt_utils import DEMOGRAPHIC_PROMPT_SIZE
 from cehrgpt.models.hf_cehrgpt import CEHRGPT2LMHeadModel
 from cehrgpt.models.special_tokens import LINEAR_PROB_TOKEN, RANDOM_TOKEN
@@ -151,11 +153,22 @@ def value_text(tokenizer, concept_id: str, value: str) -> str:
     return f"{bins[index]['start_val']:.4g} to {bins[index]['end_val']:.4g} {unit}"
 
 
+def patient_of_tokens(real: torch.Tensor) -> torch.Tensor:
+    """
+    (batch, T) the patient of every token, numbered from 1 over the batch in the order of the samples, 0 on padding.
+
+    A patient is a run of real tokens: a row has one, a row of sample packing several with a padding between them.
+    """
+    starts = real.clone()
+    starts[:, 1:] &= ~real[:, :-1]
+    return starts.flatten().cumsum(0).view_as(real) * real
+
+
 def write_samples(model, tokenizer, data_loader, explain, folder: Path) -> None:
     """
     Writes the token importance of the samples of the loader into the folder, a file per batch.
 
-    explain gives the columns of a batch: (batch, T) scores of the tokens or a (batch,) value of the samples.
+    explain gives the columns of a batch: (batch, T) scores of the tokens or a value of every sample.
     """
     with AsyncParquetWriter() as writer:
         for batch in tqdm(data_loader, desc=f"Token importance into {folder}"):
@@ -166,17 +179,15 @@ def write_samples(model, tokenizer, data_loader, explain, folder: Path) -> None:
             for column in ("age_at_index", "epoch_times", "ages"):
                 batch.pop(column, None)
             batch = {k: v.to(model.device) for k, v in batch.items()}
-            real = batch["attention_mask"].bool().cpu()
-            concept_ids = [
-                tokenizer.convert_ids_to_tokens(ids[mask].tolist())
-                for ids, mask in zip(batch["input_ids"].cpu(), real)
-            ]
+            patients = patient_of_tokens(batch["attention_mask"].bool().cpu())
+            masks = [patients == i + 1 for i in range(len(person_ids))]
+            input_ids = batch["input_ids"].cpu()
+            concept_ids = [tokenizer.convert_ids_to_tokens(input_ids[mask].tolist()) for mask in masks]
             # The value of every numeric or categorical event, None for the other tokens
             values = [[None] * len(c) for c in concept_ids]
             if "value_indicators" in batch:
-                for i, (indicators, value_ids, mask) in enumerate(
-                    zip(batch["value_indicators"].cpu(), batch["values"].cpu(), real)
-                ):
+                indicators, value_ids = batch["value_indicators"].cpu(), batch["values"].cpu()
+                for i, mask in enumerate(masks):
                     for j in np.flatnonzero(indicators[mask].numpy()):
                         value = tokenizer.decode_value([int(value_ids[mask][j])], skip_special_tokens=False)[0]
                         values[i][j] = value_text(tokenizer, concept_ids[i][j], value)
@@ -194,7 +205,7 @@ def write_samples(model, tokenizer, data_loader, explain, folder: Path) -> None:
                     "concept_ids": concept_ids,
                     "values": values,
                     **{
-                        name: [row[mask].numpy() for row, mask in zip(column, real)] if column.dim() == 2 else column.numpy()
+                        name: [column[mask].numpy() for mask in masks] if column.dim() == 2 else column.numpy()
                         for name, column in columns.items()
                     },
                 }
@@ -222,7 +233,7 @@ class Explainer:
 
     def explain(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         """
-        The columns of a batch: (batch, T) scores of the tokens or a (batch,) value of the samples.
+        The columns of a batch: (batch, T) scores of the tokens or a value of every sample.
 
         importance and baseline_importance are required, any other column is saved as it is.
         """
@@ -263,10 +274,14 @@ def run(explainer: Explainer) -> None:
     processed_dataset, cehrgpt_tokenizer, _, _ = _load_or_create_prepared_dataset(
         cehrgpt_args, data_args, model_args, training_args, cehrgpt_tokenizer
     )
-    data_collator = CehrGptDataCollator(
+    # Where feature extraction cuts a patient
+    max_length = cehrgpt_model.config.max_position_embeddings
+    collator_class = CehrGptDataCollator
+    if cehrgpt_args.sample_packing:
+        collator_class = partial(SamplePackingCehrGptDataCollator, cehrgpt_args.max_tokens_per_batch, max_length)
+    data_collator = collator_class(
         tokenizer=cehrgpt_tokenizer,
-        # Where feature extraction cuts a patient
-        max_length=cehrgpt_model.config.max_position_embeddings,
+        max_length=cehrgpt_args.max_tokens_per_batch if cehrgpt_args.sample_packing else max_length,
         include_values=cehrgpt_model.config.include_values,
         pretraining=False,
         include_ttv_prediction=False,
@@ -277,7 +292,7 @@ def run(explainer: Explainer) -> None:
     info = {
         "target": target,
         "model_name_or_path": os.path.abspath(os.path.expanduser(model_args.model_name_or_path)),
-        "max_length": data_collator.max_length,
+        "max_length": max_length,
         "num_decoder_layers": len(cehrgpt_model.cehrgpt.h),
         "num_probe_layers": num_probe_layers_of(cehrgpt_model, target),
     }
@@ -318,9 +333,18 @@ def run(explainer: Explainer) -> None:
         if not len(dataset) and not split_folder.exists():
             continue
         split_folder.mkdir(parents=True, exist_ok=True)
+        batch_sampler = None
+        if cehrgpt_args.sample_packing:
+            batch_sampler = SamplePackingBatchSampler(
+                lengths=dataset["num_of_concepts"],
+                max_tokens_per_batch=cehrgpt_args.max_tokens_per_batch,
+                max_position_embeddings=max_length,
+                seed=training_args.seed,
+            )
         data_loader = DataLoader(
             dataset=dataset,
-            batch_size=training_args.per_device_eval_batch_size,
+            batch_size=1 if batch_sampler else training_args.per_device_eval_batch_size,
+            batch_sampler=batch_sampler,
             num_workers=training_args.dataloader_num_workers,
             collate_fn=data_collator,
             pin_memory=training_args.dataloader_pin_memory,

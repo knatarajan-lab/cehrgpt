@@ -12,8 +12,9 @@ import os
 from pathlib import Path
 
 import pandas as pd
+import torch
 
-from cehrgpt.explainability.cohort_runner import Explainer, run
+from cehrgpt.explainability.cohort_runner import Explainer, patient_of_tokens, run
 from cehrgpt.explainability.gradient_attribution import input_x_gradient, load_probe
 
 
@@ -37,11 +38,15 @@ class GradientAttribution(Explainer):
 
     def explain(self, batch):
         attribution, probability = input_x_gradient(self.model, batch, self.weight, self.bias)
-        real = batch["attention_mask"].bool()
+        patients = patient_of_tokens(batch["attention_mask"].bool())
+        # Of every patient: the total of the absolute attribution and the number of tokens
+        totals = torch.zeros(int(patients.max()) + 1, device=patients.device).index_add_(
+            0, patients.flatten(), attribution.abs().flatten()
+        )
         return {
-            "importance": attribution.abs() / attribution.abs().sum(dim=-1, keepdim=True),
+            "importance": attribution.abs() / totals[patients],
             # Every token the same: lift is the importance over an even spread
-            "baseline_importance": real / real.sum(dim=-1, keepdim=True),
+            "baseline_importance": 1 / torch.bincount(patients.flatten())[patients],
             "attribution": attribution,
             "predicted_boolean_probability": probability,
         }
