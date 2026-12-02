@@ -96,7 +96,7 @@ class AttentionCapture:
         decoder = [block.attn for block in model.cehrgpt.h]
         probe = (
             [block.crossattention for block in model.linear_prob.linear_prob]
-            if model.linear_prob is not None
+            if getattr(model, "linear_prob", None) is not None
             else []
         )
         self.self_attentions: List[Optional[torch.Tensor]] = [None] * len(decoder)

@@ -203,7 +203,9 @@ def write_samples(model, tokenizer, data_loader, explain, folder: Path) -> None:
 
 
 def num_probe_layers_of(model, target: str) -> int:
-    return len(model.linear_prob.linear_prob) if target == "global" and model.linear_prob is not None else 0
+    # A model from before the probe module has no linear_prob
+    probe = getattr(model, "linear_prob", None)
+    return len(probe.linear_prob) if target == "global" and probe is not None else 0
 
 
 class Explainer:
