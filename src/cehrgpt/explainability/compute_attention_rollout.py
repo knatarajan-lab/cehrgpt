@@ -53,8 +53,10 @@ class ConceptImportanceAggregator:
     def __init__(self):
         self.num_samples = 0
         self.num_positive = 0
-        # Per concept: the samples it is in, its importance, its baseline, its importance in positive samples
-        self._totals = defaultdict(lambda: np.zeros(4))
+        # Per concept: the samples it is in, its importance, its baseline, its importance in positive samples,
+        # and its signed attribution in all and in positive samples when the method has one
+        self._totals = defaultdict(lambda: np.zeros(6))
+        self._signed = False
 
     def add(
         self,
@@ -62,13 +64,16 @@ class ConceptImportanceAggregator:
         importance: Sequence[float],
         baseline_importance: Sequence[float],
         label: bool,
+        attribution: Optional[Sequence[float]] = None,
     ) -> None:
+        self._signed = self._signed or attribution is not None
         per_concept = (
             pd.DataFrame(
                 {
                     "concept_id": list(concept_ids),
                     "importance": np.asarray(importance, dtype=np.float64),
                     "baseline": np.asarray(baseline_importance, dtype=np.float64),
+                    "attribution": 0.0 if attribution is None else np.asarray(attribution, dtype=np.float64),
                 }
             )
             .groupby("concept_id", sort=False)
@@ -77,10 +82,19 @@ class ConceptImportanceAggregator:
         self.num_samples += 1
         self.num_positive += int(label)
         for concept_id, row in per_concept.iterrows():
-            self._totals[concept_id] += (1, row["importance"], row["baseline"], row["importance"] * label)
+            self._totals[concept_id] += (
+                1,
+                row["importance"],
+                row["baseline"],
+                row["importance"] * label,
+                row["attribution"],
+                row["attribution"] * label,
+            )
 
     def to_frame(self) -> pd.DataFrame:
-        counts, importance, baseline, positive = np.array(list(self._totals.values())).reshape(-1, 4).T
+        counts, importance, baseline, positive, signed, signed_positive = (
+            np.array(list(self._totals.values())).reshape(-1, 6).T
+        )
         num_negative = self.num_samples - self.num_positive
         frame = pd.DataFrame(
             {
@@ -94,6 +108,12 @@ class ConceptImportanceAggregator:
                 "mean_importance_negative": (importance - positive) / num_negative if num_negative else np.nan,
             }
         )
+        if self._signed:
+            # Signed: above 0 the concept raises the logit of the probe, below 0 it lowers it
+            frame["mean_attribution"] = signed / self.num_samples
+            frame["mean_attribution_when_present"] = signed / counts
+            frame["mean_attribution_positive"] = signed_positive / self.num_positive if self.num_positive else np.nan
+            frame["mean_attribution_negative"] = (signed - signed_positive) / num_negative if num_negative else np.nan
         return frame.sort_values("mean_importance", ascending=False, ignore_index=True)
 
 
@@ -314,6 +334,8 @@ def run(method: str, attn_implementation: Optional[str], build_explainer) -> Pat
                         importance / importance.sum(),
                         baseline / baseline.sum(),
                         row.boolean_value,
+                        # Only the gradient attribution has it
+                        row.attribution[skip:] if "attribution" in row._fields else None,
                     )
         suffix = "_no_prompt" if skip else ""
         aggregator.to_frame().to_csv(output_folder / f"{split}_concept_importance{suffix}.csv", index=False)
