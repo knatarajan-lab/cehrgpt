@@ -4,7 +4,7 @@ import unittest
 import torch
 
 from cehrgpt.explainability import attention_rollout as ar
-from cehrgpt.explainability import compute_attention_rollout as tool
+from cehrgpt.explainability import cohort_runner as tool
 from tests.unit_tests.models.motor_tte_loss_test import build_model
 
 
