@@ -463,6 +463,13 @@ class CehrGPTArguments:
             "help": "compute_attention_rollout: explain every sample of these subject ids only"
         },
     )
+    attention_rollout_exclude_prompt: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "compute_attention_rollout: summarize without the demographic prompt at the start "
+            "of every sample, the rest renormalized, into *_concept_importance_no_prompt.csv"
+        },
+    )
     add_random_token: Optional[bool] = dataclasses.field(
         default=False,
         metadata={

@@ -22,6 +22,7 @@ from tqdm import tqdm
 from transformers.utils import logging
 
 from cehrgpt.data.hf_cehrgpt_dataset_collator import CehrGptDataCollator
+from cehrgpt.gpt_utils import DEMOGRAPHIC_PROMPT_SIZE
 from cehrgpt.models.hf_cehrgpt import CEHRGPT2LMHeadModel
 from cehrgpt.models.special_tokens import LINEAR_PROB_TOKEN, RANDOM_TOKEN
 from cehrgpt.runners.data_utils import get_torch_dtype
@@ -117,6 +118,22 @@ def select_samples(
     return DatasetDict(selected)
 
 
+def value_text(tokenizer, concept_id: str, value: str) -> str:
+    """The value the model sees: a bin as its range in the most common unit, else the value token."""
+    stats = tokenizer._numeric_event_statistics
+    if not value.startswith("BIN:") or concept_id not in stats._concept_unit_mapping:
+        return value
+    units = stats._concept_unit_mapping[concept_id]
+    unit = units[int(np.argmax(stats._concept_prob_mapping[concept_id]))]
+    bins = stats._lab_stats_mapping[(concept_id, unit)]["bins"]
+    index = value.split(":")[1]
+    # BIN:unknown, or a bin the statistics do not have
+    if not index.isnumeric() or int(index) >= len(bins):
+        return value
+    index = int(index)
+    return f"{bins[index]['start_val']:.4g} to {bins[index]['end_val']:.4g} {unit}"
+
+
 def write_rollout(model, tokenizer, data_loader, target: str, num_probe_layers: int, folder: Path) -> None:
     """Writes the token importance of the samples of the loader into the folder, a file per batch."""
     with AsyncParquetWriter() as writer:
@@ -129,6 +146,19 @@ def write_rollout(model, tokenizer, data_loader, target: str, num_probe_layers: 
                 batch.pop(column, None)
             batch = {k: v.to(model.device) for k, v in batch.items()}
             real = batch["attention_mask"].bool().cpu()
+            concept_ids = [
+                tokenizer.convert_ids_to_tokens(ids[mask].tolist())
+                for ids, mask in zip(batch["input_ids"].cpu(), real)
+            ]
+            # The value of every numeric or categorical event, None for the other tokens
+            values = [[None] * len(c) for c in concept_ids]
+            if "value_indicators" in batch:
+                for i, (indicators, value_ids, mask) in enumerate(
+                    zip(batch["value_indicators"].cpu(), batch["values"].cpu(), real)
+                ):
+                    for j in np.flatnonzero(indicators[mask].numpy()):
+                        value = tokenizer.decode_value([int(value_ids[mask][j])], skip_special_tokens=False)[0]
+                        values[i][j] = value_text(tokenizer, concept_ids[i][j], value)
             importance = compute_token_importance(model, batch, target=target).cpu()
             baseline = uniform_attention_baseline(
                 batch["attention_mask"], len(model.cehrgpt.h), num_probe_layers
@@ -143,10 +173,8 @@ def write_rollout(model, tokenizer, data_loader, target: str, num_probe_layers: 
                     "prediction_time_posix": prediction_time_posix,
                     "boolean_value": labels,
                     # Aligned to the input tokens of the patient, padding left out
-                    "concept_ids": [
-                        tokenizer.convert_ids_to_tokens(ids[mask].tolist())
-                        for ids, mask in zip(batch["input_ids"].cpu(), real)
-                    ],
+                    "concept_ids": concept_ids,
+                    "values": values,
                     "importance": [row[mask].numpy() for row, mask in zip(importance, real)],
                     "baseline_importance": [row[mask].numpy() for row, mask in zip(baseline, real)],
                 }
@@ -261,12 +289,21 @@ def main():
         # The samples of some subjects are no summary of a cohort: the one that is there is left
         if cehrgpt_args.attention_rollout_subject_id:
             continue
+        # Without the prompt, the importance and baseline of the rest are renormalized to sum to 1
+        skip = DEMOGRAPHIC_PROMPT_SIZE if cehrgpt_args.attention_rollout_exclude_prompt else 0
         aggregator = ConceptImportanceAggregator()
         for file in glob.glob(str(split_folder / "*.parquet")):
             for row in pd.read_parquet(file).itertuples():
                 if (row.subject_id, int(row.prediction_time_posix)) in selected[split]:
-                    aggregator.add(row.concept_ids, row.importance, row.baseline_importance, row.boolean_value)
-        aggregator.to_frame().to_csv(output_folder / f"{split}_concept_importance.csv", index=False)
+                    importance, baseline = row.importance[skip:], row.baseline_importance[skip:]
+                    aggregator.add(
+                        row.concept_ids[skip:],
+                        importance / importance.sum(),
+                        baseline / baseline.sum(),
+                        row.boolean_value,
+                    )
+        suffix = "_no_prompt" if skip else ""
+        aggregator.to_frame().to_csv(output_folder / f"{split}_concept_importance{suffix}.csv", index=False)
         num_samples[split] = aggregator.num_samples
 
     if not cehrgpt_args.attention_rollout_subject_id:
