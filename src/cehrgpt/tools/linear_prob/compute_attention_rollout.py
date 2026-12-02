@@ -126,9 +126,11 @@ def value_text(tokenizer, concept_id: str, value: str) -> str:
     units = stats._concept_unit_mapping[concept_id]
     unit = units[int(np.argmax(stats._concept_prob_mapping[concept_id]))]
     bins = stats._lab_stats_mapping[(concept_id, unit)]["bins"]
-    index = int(value.split(":")[1])
-    if index >= len(bins):
+    index = value.split(":")[1]
+    # BIN:unknown, or a bin the statistics do not have
+    if not index.isnumeric() or int(index) >= len(bins):
         return value
+    index = int(index)
     return f"{bins[index]['start_val']:.4g} to {bins[index]['end_val']:.4g} {unit}"
 
 
