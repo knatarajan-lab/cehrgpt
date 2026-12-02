@@ -1,12 +1,15 @@
 """
 Input x gradient of the linear probe on the global features of a cohort, with the arguments of
-compute_attention_rollout. --output_dir is the folder of the probe (feature_processor_global.pickle, logistic_global/).
+compute_attention_rollout. --gradient_attribution_probe_dir is the folder of the probe on the global features
+(feature_processor.pickle and model.pickle, as in logistic_global/).
 
 importance is the absolute attribution of a token over their sum, attribution the signed one.
---gradient_attribution_check_parity compares the probabilities with the saved predictions of the probe.
+--gradient_attribution_test_predictions compares the probabilities with the saved predictions of the probe.
 """
 
 import glob
+import os
+from pathlib import Path
 
 import pandas as pd
 
@@ -25,8 +28,12 @@ class GradientAttribution(Explainer):
         super().setup(model, cehrgpt_args, output_dir)
         if self.target != "global":
             raise ValueError("The gradient attribution explains the global features only")
-        self.weight, self.bias = load_probe(output_dir)
-        self.check_parity = cehrgpt_args.gradient_attribution_check_parity
+        if not cehrgpt_args.gradient_attribution_probe_dir:
+            raise ValueError("--gradient_attribution_probe_dir is required")
+        self.weight, self.bias = load_probe(Path(cehrgpt_args.gradient_attribution_probe_dir))
+        if len(self.weight) != model.config.n_embd:
+            raise ValueError(f"The probe has {len(self.weight)} features, the global features {model.config.n_embd}")
+        self.test_predictions = cehrgpt_args.gradient_attribution_test_predictions
 
     def explain(self, batch):
         attribution, probability = input_x_gradient(self.model, batch, self.weight, self.bias)
@@ -40,11 +47,13 @@ class GradientAttribution(Explainer):
         }
 
     def finish(self, output_folder):
-        if not self.check_parity:
+        if not self.test_predictions:
             return
         columns = ["subject_id", "prediction_time", "predicted_boolean_probability"]
-        predictions = glob.glob(str(output_folder.parent / "logistic_global" / "test_predictions" / "*.parquet"))
+        predictions = glob.glob(os.path.join(self.test_predictions, "*.parquet"))
         samples = glob.glob(str(output_folder / "test" / "*.parquet"))
+        if not predictions or not samples:
+            raise ValueError(f"No parquet file in {self.test_predictions} or in {output_folder / 'test'}")
         both = pd.concat(pd.read_parquet(f, columns=columns) for f in samples).merge(
             pd.concat(pd.read_parquet(f, columns=columns) for f in predictions),
             on=["subject_id", "prediction_time"],

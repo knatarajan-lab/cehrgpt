@@ -19,11 +19,11 @@ def fold_probe(feature_scaler, logistic) -> Tuple[torch.Tensor, torch.Tensor]:
     return torch.tensor(weight, dtype=torch.float32), torch.tensor(bias, dtype=torch.float32)
 
 
-def load_probe(output_dir: Path) -> Tuple[torch.Tensor, torch.Tensor]:
-    """The probe that train_with_cehrgpt_features saved for the global features in output_dir."""
-    with open(output_dir / "feature_processor_global.pickle", "rb") as f:
+def load_probe(probe_dir: Path) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The probe of train_with_cehrgpt_features in its folder: feature_processor.pickle and model.pickle."""
+    with open(probe_dir / "feature_processor.pickle", "rb") as f:
         feature_scaler = pickle.load(f)["feature_scaler"]
-    with open(output_dir / "logistic_global" / "model.pickle", "rb") as f:
+    with open(probe_dir / "model.pickle", "rb") as f:
         return fold_probe(feature_scaler, pickle.load(f))
 
 

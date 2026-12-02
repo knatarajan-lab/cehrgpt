@@ -470,11 +470,19 @@ class CehrGPTArguments:
             "of every sample, the rest renormalized, into *_concept_importance_no_prompt.csv"
         },
     )
-    gradient_attribution_check_parity: Optional[bool] = dataclasses.field(
-        default=False,
+    gradient_attribution_probe_dir: Optional[str] = dataclasses.field(
+        default=None,
         metadata={
-            "help": "compute_gradient_attribution: compare the probabilities of the probe in torch with its "
-            "saved test predictions, and fail when they are apart"
+            "help": "compute_gradient_attribution: the folder of the probe on the global features, with its "
+            "feature_processor.pickle and model.pickle (logistic_global/ of train_with_cehrgpt_features)"
+        },
+    )
+    gradient_attribution_test_predictions: Optional[str] = dataclasses.field(
+        default=None,
+        metadata={
+            "help": "compute_gradient_attribution: the folder of the saved test predictions of the probe. "
+            "When given, the probabilities of the probe in torch are compared with them, and the run fails "
+            "when they are apart"
         },
     )
     add_random_token: Optional[bool] = dataclasses.field(
