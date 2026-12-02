@@ -2,7 +2,7 @@
 Explains the samples of a cohort with a method, with the arguments of feature extraction: the token importance of
 every sample and the summary of the concepts.
 
-A saved sample is not run again. See --attention_rollout_max_samples and --attention_rollout_subject_id.
+A saved sample is not run again. See --explain_max_samples and --explain_subject_id.
 """
 
 import glob
@@ -218,7 +218,7 @@ class Explainer:
     def setup(self, model, cehrgpt_args, output_dir: Path) -> None:
         """Once, before the first batch."""
         self.model = model
-        self.target = cehrgpt_args.attention_rollout_target
+        self.target = cehrgpt_args.explain_target
 
     def explain(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         """
@@ -240,7 +240,7 @@ def run(explainer: Explainer) -> None:
         # CUDA has not been initialized yet, so this pins the first of the requested GPUs
         os.environ["CUDA_VISIBLE_DEVICES"] = resolve_gpu_ids(cehrgpt_args.gpu_ids)[0]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    target = cehrgpt_args.attention_rollout_target
+    target = cehrgpt_args.explain_target
     output_folder = Path(training_args.output_dir) / f"{method}_{target}"
     info_file = output_folder / f"{method}_info.json"
 
@@ -303,8 +303,8 @@ def run(explainer: Explainer) -> None:
         splits["test"] = processed_dataset["test"]
     splits = select_samples(
         splits,
-        cehrgpt_args.attention_rollout_subject_id,
-        cehrgpt_args.attention_rollout_max_samples,
+        cehrgpt_args.explain_subject_id,
+        cehrgpt_args.explain_max_samples,
         training_args.seed,
     )
     # What this run selected, saved or not: the summary of a cohort run is over these
@@ -334,10 +334,10 @@ def run(explainer: Explainer) -> None:
         )
         write_samples(cehrgpt_model, cehrgpt_tokenizer, data_loader, explainer.explain, split_folder)
         # The samples of some subjects are no summary of a cohort: the one that is there is left
-        if cehrgpt_args.attention_rollout_subject_id:
+        if cehrgpt_args.explain_subject_id:
             continue
         # Without the prompt, the importance and baseline of the rest are renormalized to sum to 1
-        skip = DEMOGRAPHIC_PROMPT_SIZE if cehrgpt_args.attention_rollout_exclude_prompt else 0
+        skip = DEMOGRAPHIC_PROMPT_SIZE if cehrgpt_args.explain_exclude_prompt else 0
         aggregator = ConceptImportanceAggregator()
         for file in glob.glob(str(split_folder / "*.parquet")):
             for row in pd.read_parquet(file).itertuples():
@@ -355,7 +355,7 @@ def run(explainer: Explainer) -> None:
         aggregator.to_frame().to_csv(output_folder / f"{split}_concept_importance{suffix}.csv", index=False)
         num_samples[split] = aggregator.num_samples
 
-    if not cehrgpt_args.attention_rollout_subject_id:
+    if not cehrgpt_args.explain_subject_id:
         info_file.write_text(json.dumps({**info, "num_samples": num_samples}, indent=2))
     explainer.finish(output_folder)
     LOG.info("The %s is in %s", method, output_folder)

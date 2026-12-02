@@ -443,30 +443,30 @@ class CehrGPTArguments:
             "(train_with_cehrgpt_features --feature_sets). Without it only the global features are saved"
         },
     )
-    attention_rollout_target: Literal["global", "local"] = dataclasses.field(
+    explain_target: Literal["global", "local"] = dataclasses.field(
         default="global",
         metadata={
-            "help": "compute_attention_rollout: the representation to explain. global is the state "
+            "help": "explainability tools: the representation to explain. global is the state "
             "of the linear probing module, local the state of the last decoder layer at the last token"
         },
     )
-    attention_rollout_max_samples: Optional[int] = dataclasses.field(
+    explain_max_samples: Optional[int] = dataclasses.field(
         default=None,
         metadata={
-            "help": "compute_attention_rollout: a random sample of this many samples of every split "
-            "(all of them by default). The eager attention it needs is slow on long sequences"
+            "help": "explainability tools: a random sample of this many samples of every split "
+            "(all of them by default). The eager attention of the rollout is slow on long sequences"
         },
     )
-    attention_rollout_subject_id: Optional[List[int]] = dataclasses.field(
+    explain_subject_id: Optional[List[int]] = dataclasses.field(
         default=None,
         metadata={
-            "help": "compute_attention_rollout: explain every sample of these subject ids only"
+            "help": "explainability tools: explain every sample of these subject ids only"
         },
     )
-    attention_rollout_exclude_prompt: Optional[bool] = dataclasses.field(
+    explain_exclude_prompt: Optional[bool] = dataclasses.field(
         default=False,
         metadata={
-            "help": "compute_attention_rollout: summarize without the demographic prompt at the start "
+            "help": "explainability tools: summarize without the demographic prompt at the start "
             "of every sample, the rest renormalized, into *_concept_importance_no_prompt.csv"
         },
     )

@@ -210,7 +210,7 @@ class LinearProbMultiWorkerIntegrationTest(unittest.TestCase):
             # Below the 128 of the model: sample packing cuts a patient at the length of the model
             "--max_position_embeddings", "64",
             "--sample_packing",
-            "--attention_rollout_max_samples", "6",
+            "--explain_max_samples", "6",
         ]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(
             cohort_runner,

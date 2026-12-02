@@ -1,7 +1,7 @@
 """
 Attention rollout of the linear probing features of a cohort, with the arguments of feature extraction.
 
-A saved sample is not run again. See --attention_rollout_max_samples and --attention_rollout_subject_id.
+A saved sample is not run again. See --explain_max_samples and --explain_subject_id.
 """
 
 from cehrgpt.explainability.attention_rollout import (
