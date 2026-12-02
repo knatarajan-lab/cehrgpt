@@ -16,12 +16,6 @@ class AttentionRollout(Explainer):
     # Only the eager attention computes the attention weights
     attn_implementation = "eager"
 
-    def setup(self, model, cehrgpt_args, output_dir):
-        super().setup(model, cehrgpt_args, output_dir)
-        # The attention matrices of a packed row are of its length squared
-        if cehrgpt_args.sample_packing:
-            raise ValueError("The attention rollout does not support --sample_packing")
-
     def explain(self, batch):
         return {
             "importance": compute_token_importance(self.model, batch, target=self.target),
