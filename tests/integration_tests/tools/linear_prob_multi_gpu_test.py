@@ -21,7 +21,7 @@ from cehrgpt.models.pretrained_embeddings import (
     PRETRAINED_EMBEDDING_VECTOR_FILE_NAME,
 )
 from cehrgpt.runners.hf_cehrgpt_pretrain_runner import main as train_main
-from cehrgpt.tools.linear_prob import compute_attention_rollout as rollout
+from cehrgpt.explainability import compute_attention_rollout as rollout
 from cehrgpt.tools.linear_prob import compute_cehrgpt_features as cf
 from cehrgpt.tools.linear_prob.feature_io import read_feature_info
 
