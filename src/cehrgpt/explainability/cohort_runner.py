@@ -263,17 +263,10 @@ def run(explainer: Explainer) -> None:
     processed_dataset, cehrgpt_tokenizer, _, _ = _load_or_create_prepared_dataset(
         cehrgpt_args, data_args, model_args, training_args, cehrgpt_tokenizer
     )
-    if cehrgpt_model.config.max_position_embeddings < model_args.max_position_embeddings:
-        cehrgpt_model.config.max_position_embeddings = model_args.max_position_embeddings
-        cehrgpt_model.resize_position_embeddings(model_args.max_position_embeddings)
     data_collator = CehrGptDataCollator(
         tokenizer=cehrgpt_tokenizer,
-        # Where feature extraction cuts a patient: with sample packing that is the length of the model
-        max_length=(
-            cehrgpt_model.config.max_position_embeddings
-            if cehrgpt_args.sample_packing
-            else model_args.max_position_embeddings
-        ),
+        # Where feature extraction cuts a patient
+        max_length=cehrgpt_model.config.max_position_embeddings,
         include_values=cehrgpt_model.config.include_values,
         pretraining=False,
         include_ttv_prediction=False,
@@ -336,12 +329,14 @@ def run(explainer: Explainer) -> None:
         # The samples of some subjects are no summary of a cohort: the one that is there is left
         if cehrgpt_args.explain_subject_id:
             continue
-        # Without the prompt, the importance and baseline of the rest are renormalized to sum to 1
-        skip = DEMOGRAPHIC_PROMPT_SIZE if cehrgpt_args.explain_exclude_prompt else 0
         aggregator = ConceptImportanceAggregator()
         for file in glob.glob(str(split_folder / "*.parquet")):
             for row in pd.read_parquet(file).itertuples():
                 if (row.subject_id, int(row.prediction_time_posix)) in selected[split]:
+                    # Without the prompt, the importance and baseline of the rest are renormalized to sum to 1.
+                    # A patient cut without --include_demographics starts at a visit and has no prompt
+                    has_prompt = str(row.concept_ids[0]).startswith("year:")
+                    skip = DEMOGRAPHIC_PROMPT_SIZE if cehrgpt_args.explain_exclude_prompt and has_prompt else 0
                     importance, baseline = row.importance[skip:], row.baseline_importance[skip:]
                     aggregator.add(
                         row.concept_ids[skip:],

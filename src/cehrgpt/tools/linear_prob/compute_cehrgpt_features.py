@@ -447,19 +447,6 @@ def main():
             cehrgpt_args, data_args, model_args, training_args, cehrgpt_tokenizer
         )
 
-    if (
-        cehrgpt_model.config.max_position_embeddings
-        < model_args.max_position_embeddings
-    ):
-        LOG.info(
-            "Increase model.config.max_position_embeddings to %s",
-            model_args.max_position_embeddings,
-        )
-        cehrgpt_model.config.max_position_embeddings = (
-            model_args.max_position_embeddings
-        )
-        cehrgpt_model.resize_position_embeddings(model_args.max_position_embeddings)
-
     train_set = concatenate_datasets(
         [processed_dataset[s] for s in ("train", "validation") if s in processed_dataset]
     )
@@ -497,7 +484,8 @@ def main():
         max_length=(
             cehrgpt_args.max_tokens_per_batch
             if cehrgpt_args.sample_packing
-            else model_args.max_position_embeddings
+            # A patient is cut at the context window of the model, with sample packing or without
+            else cehrgpt_model.config.max_position_embeddings
         ),
         include_values=cehrgpt_model.config.include_values,
         pretraining=False,

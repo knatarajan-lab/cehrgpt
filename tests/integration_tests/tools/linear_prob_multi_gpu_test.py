@@ -207,9 +207,8 @@ class LinearProbMultiWorkerIntegrationTest(unittest.TestCase):
         output_dir = os.path.join(self.temp_dir, "rollout")
         argv = self.base_argv + [
             "--output_dir", output_dir,
-            # Below the 128 of the model: sample packing cuts a patient at the length of the model
+            # Below the 128 of the model: a patient is cut at the context window of the model
             "--max_position_embeddings", "64",
-            "--sample_packing",
             "--explain_max_samples", "6",
         ]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(
