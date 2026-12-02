@@ -192,8 +192,9 @@ def variant_paths(output_dir: Path, name: str, as_saved: bool):
     The vectors as they were saved keep the paths of a single model (logistic/), which meds-evaluation and the
     earlier results use; the global and local features get logistic_global/ and logistic_local/ next to it.
     """
-    suffix = "" if as_saved else f"_{name}"
-    return output_dir / f"feature_processor{suffix}.pickle", output_dir / f"logistic{suffix}"
+    logistic_dir = output_dir / ("logistic" if as_saved else f"logistic_{name}")
+    # The processor is next to the model it was fitted for
+    return logistic_dir / "feature_processor.pickle", logistic_dir
 
 
 def scale_local(
