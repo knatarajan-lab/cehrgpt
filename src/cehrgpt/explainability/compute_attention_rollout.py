@@ -53,8 +53,10 @@ class ConceptImportanceAggregator:
     def __init__(self):
         self.num_samples = 0
         self.num_positive = 0
-        # Per concept: the samples it is in, its importance, its baseline, its importance in positive samples
-        self._totals = defaultdict(lambda: np.zeros(4))
+        # Per concept: the samples it is in, its importance, its baseline, its importance in positive samples,
+        # and its signed attribution in all and in positive samples when the method has one
+        self._totals = defaultdict(lambda: np.zeros(6))
+        self._signed = False
 
     def add(
         self,
@@ -62,13 +64,16 @@ class ConceptImportanceAggregator:
         importance: Sequence[float],
         baseline_importance: Sequence[float],
         label: bool,
+        attribution: Optional[Sequence[float]] = None,
     ) -> None:
+        self._signed = self._signed or attribution is not None
         per_concept = (
             pd.DataFrame(
                 {
                     "concept_id": list(concept_ids),
                     "importance": np.asarray(importance, dtype=np.float64),
                     "baseline": np.asarray(baseline_importance, dtype=np.float64),
+                    "attribution": 0.0 if attribution is None else np.asarray(attribution, dtype=np.float64),
                 }
             )
             .groupby("concept_id", sort=False)
@@ -77,10 +82,19 @@ class ConceptImportanceAggregator:
         self.num_samples += 1
         self.num_positive += int(label)
         for concept_id, row in per_concept.iterrows():
-            self._totals[concept_id] += (1, row["importance"], row["baseline"], row["importance"] * label)
+            self._totals[concept_id] += (
+                1,
+                row["importance"],
+                row["baseline"],
+                row["importance"] * label,
+                row["attribution"],
+                row["attribution"] * label,
+            )
 
     def to_frame(self) -> pd.DataFrame:
-        counts, importance, baseline, positive = np.array(list(self._totals.values())).reshape(-1, 4).T
+        counts, importance, baseline, positive, signed, signed_positive = (
+            np.array(list(self._totals.values())).reshape(-1, 6).T
+        )
         num_negative = self.num_samples - self.num_positive
         frame = pd.DataFrame(
             {
@@ -94,6 +108,12 @@ class ConceptImportanceAggregator:
                 "mean_importance_negative": (importance - positive) / num_negative if num_negative else np.nan,
             }
         )
+        if self._signed:
+            # Signed: above 0 the concept raises the logit of the probe, below 0 it lowers it
+            frame["mean_attribution"] = signed / self.num_samples
+            frame["mean_attribution_when_present"] = signed / counts
+            frame["mean_attribution_positive"] = signed_positive / self.num_positive if self.num_positive else np.nan
+            frame["mean_attribution_negative"] = (signed - signed_positive) / num_negative if num_negative else np.nan
         return frame.sort_values("mean_importance", ascending=False, ignore_index=True)
 
 
@@ -134,10 +154,14 @@ def value_text(tokenizer, concept_id: str, value: str) -> str:
     return f"{bins[index]['start_val']:.4g} to {bins[index]['end_val']:.4g} {unit}"
 
 
-def write_rollout(model, tokenizer, data_loader, target: str, num_probe_layers: int, folder: Path) -> None:
-    """Writes the token importance of the samples of the loader into the folder, a file per batch."""
+def write_rollout(model, tokenizer, data_loader, explain, folder: Path) -> None:
+    """
+    Writes the token importance of the samples of the loader into the folder, a file per batch.
+
+    explain gives the columns of a batch: (batch, T) scores of the tokens or a (batch,) value of the samples.
+    """
     with AsyncParquetWriter() as writer:
-        for batch in tqdm(data_loader, desc=f"Attention rollout into {folder}"):
+        for batch in tqdm(data_loader, desc=f"Token importance into {folder}"):
             person_ids = batch.pop("person_id").numpy().astype(int).reshape(-1)
             prediction_time_posix = batch.pop("index_date").numpy().reshape(-1)
             labels = batch.pop("classifier_label").numpy().astype(bool).reshape(-1)
@@ -159,10 +183,7 @@ def write_rollout(model, tokenizer, data_loader, target: str, num_probe_layers: 
                     for j in np.flatnonzero(indicators[mask].numpy()):
                         value = tokenizer.decode_value([int(value_ids[mask][j])], skip_special_tokens=False)[0]
                         values[i][j] = value_text(tokenizer, concept_ids[i][j], value)
-            importance = compute_token_importance(model, batch, target=target).cpu()
-            baseline = uniform_attention_baseline(
-                batch["attention_mask"], len(model.cehrgpt.h), num_probe_layers
-            ).cpu()
+            columns = {name: column.cpu() for name, column in explain(batch).items()}
             rollout_pd = pd.DataFrame(
                 {
                     "subject_id": person_ids,
@@ -175,29 +196,40 @@ def write_rollout(model, tokenizer, data_loader, target: str, num_probe_layers: 
                     # Aligned to the input tokens of the patient, padding left out
                     "concept_ids": concept_ids,
                     "values": values,
-                    "importance": [row[mask].numpy() for row, mask in zip(importance, real)],
-                    "baseline_importance": [row[mask].numpy() for row, mask in zip(baseline, real)],
+                    **{
+                        name: [row[mask].numpy() for row, mask in zip(column, real)] if column.dim() == 2 else column.numpy()
+                        for name, column in columns.items()
+                    },
                 }
             )
             writer.write(rollout_pd, folder / f"{uuid.uuid4()}.parquet")
 
 
-def main():
+def rollout_explainer(model, target: str, num_probe_layers: int, output_dir: Path):
+    return lambda batch: {
+        "importance": compute_token_importance(model, batch, target=target),
+        "baseline_importance": uniform_attention_baseline(
+            batch["attention_mask"], len(model.cehrgpt.h), num_probe_layers
+        ),
+    }
+
+
+def run(method: str, attn_implementation: Optional[str], build_explainer) -> Path:
+    """Explains the samples of a cohort with the method into <output_dir>/<method>_<target>, and returns that folder."""
     cehrgpt_args, data_args, model_args, training_args = parse_runner_args()
     if cehrgpt_args.gpu_ids:
         # CUDA has not been initialized yet, so this pins the first of the requested GPUs
         os.environ["CUDA_VISIBLE_DEVICES"] = resolve_gpu_ids(cehrgpt_args.gpu_ids)[0]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     target = cehrgpt_args.attention_rollout_target
-    output_folder = Path(training_args.output_dir) / f"attention_rollout_{target}"
-    info_file = output_folder / "attention_rollout_info.json"
+    output_folder = Path(training_args.output_dir) / f"{method}_{target}"
+    info_file = output_folder / f"{method}_info.json"
 
     cehrgpt_tokenizer = CehrGptTokenizer.from_pretrained(model_args.tokenizer_name_or_path)
-    # Only the eager attention computes the attention weights
     cehrgpt_model = (
         CEHRGPT2LMHeadModel.from_pretrained(
             model_args.model_name_or_path,
-            attn_implementation="eager",
+            attn_implementation=attn_implementation,
             torch_dtype=get_torch_dtype(model_args.torch_dtype),
         )
         .eval()
@@ -244,7 +276,7 @@ def main():
     }
     # A run adds to the samples that are saved, so they must come from the same model and length
     if info_file.exists() and not info.items() <= json.loads(info_file.read_text()).items():
-        raise ValueError(f"{output_folder} holds the rollout of other settings than {info}")
+        raise ValueError(f"{output_folder} holds the samples of other settings than {info}")
 
     splits = DatasetDict(
         {
@@ -272,6 +304,7 @@ def main():
     output_folder.mkdir(parents=True, exist_ok=True)
     if not info_file.exists():
         info_file.write_text(json.dumps(info, indent=2))
+    explain = build_explainer(cehrgpt_model, target, num_probe_layers, Path(training_args.output_dir))
     num_samples = {}
     for split, dataset in splits.items():
         split_folder = output_folder / split
@@ -285,7 +318,7 @@ def main():
             collate_fn=data_collator,
             pin_memory=training_args.dataloader_pin_memory,
         )
-        write_rollout(cehrgpt_model, cehrgpt_tokenizer, data_loader, target, num_probe_layers, split_folder)
+        write_rollout(cehrgpt_model, cehrgpt_tokenizer, data_loader, explain, split_folder)
         # The samples of some subjects are no summary of a cohort: the one that is there is left
         if cehrgpt_args.attention_rollout_subject_id:
             continue
@@ -301,6 +334,8 @@ def main():
                         importance / importance.sum(),
                         baseline / baseline.sum(),
                         row.boolean_value,
+                        # Only the gradient attribution has it
+                        row.attribution[skip:] if "attribution" in row._fields else None,
                     )
         suffix = "_no_prompt" if skip else ""
         aggregator.to_frame().to_csv(output_folder / f"{split}_concept_importance{suffix}.csv", index=False)
@@ -308,7 +343,13 @@ def main():
 
     if not cehrgpt_args.attention_rollout_subject_id:
         info_file.write_text(json.dumps({**info, "num_samples": num_samples}, indent=2))
-    LOG.info("The attention rollout is in %s", output_folder)
+    LOG.info("The %s is in %s", method, output_folder)
+    return output_folder
+
+
+def main():
+    # Only the eager attention computes the attention weights
+    run("attention_rollout", "eager", rollout_explainer)
 
 
 if __name__ == "__main__":
