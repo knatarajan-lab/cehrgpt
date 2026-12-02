@@ -118,6 +118,20 @@ def select_samples(
     return DatasetDict(selected)
 
 
+def value_text(tokenizer, concept_id: str, value: str) -> str:
+    """The value the model sees: a bin as its range in the most common unit, else the value token."""
+    stats = tokenizer._numeric_event_statistics
+    if not value.startswith("BIN:") or concept_id not in stats._concept_unit_mapping:
+        return value
+    units = stats._concept_unit_mapping[concept_id]
+    unit = units[int(np.argmax(stats._concept_prob_mapping[concept_id]))]
+    bins = stats._lab_stats_mapping[(concept_id, unit)]["bins"]
+    index = int(value.split(":")[1])
+    if index >= len(bins):
+        return value
+    return f"{bins[index]['start_val']:.4g} to {bins[index]['end_val']:.4g} {unit}"
+
+
 def write_rollout(model, tokenizer, data_loader, target: str, num_probe_layers: int, folder: Path) -> None:
     """Writes the token importance of the samples of the loader into the folder, a file per batch."""
     with AsyncParquetWriter() as writer:
@@ -130,6 +144,19 @@ def write_rollout(model, tokenizer, data_loader, target: str, num_probe_layers: 
                 batch.pop(column, None)
             batch = {k: v.to(model.device) for k, v in batch.items()}
             real = batch["attention_mask"].bool().cpu()
+            concept_ids = [
+                tokenizer.convert_ids_to_tokens(ids[mask].tolist())
+                for ids, mask in zip(batch["input_ids"].cpu(), real)
+            ]
+            # The value of every numeric or categorical event, None for the other tokens
+            values = [[None] * len(c) for c in concept_ids]
+            if "value_indicators" in batch:
+                for i, (indicators, value_ids, mask) in enumerate(
+                    zip(batch["value_indicators"].cpu(), batch["values"].cpu(), real)
+                ):
+                    for j in np.flatnonzero(indicators[mask].numpy()):
+                        value = tokenizer.decode_value([int(value_ids[mask][j])], skip_special_tokens=False)[0]
+                        values[i][j] = value_text(tokenizer, concept_ids[i][j], value)
             importance = compute_token_importance(model, batch, target=target).cpu()
             baseline = uniform_attention_baseline(
                 batch["attention_mask"], len(model.cehrgpt.h), num_probe_layers
@@ -144,10 +171,8 @@ def write_rollout(model, tokenizer, data_loader, target: str, num_probe_layers: 
                     "prediction_time_posix": prediction_time_posix,
                     "boolean_value": labels,
                     # Aligned to the input tokens of the patient, padding left out
-                    "concept_ids": [
-                        tokenizer.convert_ids_to_tokens(ids[mask].tolist())
-                        for ids, mask in zip(batch["input_ids"].cpu(), real)
-                    ],
+                    "concept_ids": concept_ids,
+                    "values": values,
                     "importance": [row[mask].numpy() for row, mask in zip(importance, real)],
                     "baseline_importance": [row[mask].numpy() for row, mask in zip(baseline, real)],
                 }
