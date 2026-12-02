@@ -2,7 +2,7 @@
 Explains the samples of a cohort with a method, with the arguments of feature extraction: the token importance of
 every sample and the summary of the concepts.
 
-A saved sample is not run again. See --attention_rollout_max_samples and --attention_rollout_subject_id.
+A saved sample is not run again. See --explain_max_samples and --explain_subject_id.
 """
 
 import glob
@@ -12,7 +12,7 @@ import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -151,7 +151,7 @@ def value_text(tokenizer, concept_id: str, value: str) -> str:
     return f"{bins[index]['start_val']:.4g} to {bins[index]['end_val']:.4g} {unit}"
 
 
-def write_rollout(model, tokenizer, data_loader, explain, folder: Path) -> None:
+def write_samples(model, tokenizer, data_loader, explain, folder: Path) -> None:
     """
     Writes the token importance of the samples of the loader into the folder, a file per batch.
 
@@ -202,14 +202,45 @@ def write_rollout(model, tokenizer, data_loader, explain, folder: Path) -> None:
             writer.write(rollout_pd, folder / f"{uuid.uuid4()}.parquet")
 
 
-def run(method: str, attn_implementation: Optional[str], build_explainer) -> Path:
-    """Explains the samples of a cohort with the method into <output_dir>/<method>_<target>, and returns that folder."""
+def num_probe_layers_of(model, target: str) -> int:
+    # A model from before the probe module has no linear_prob
+    probe = getattr(model, "linear_prob", None)
+    return len(probe.linear_prob) if target == "global" and probe is not None else 0
+
+
+class Explainer:
+    """A method that scores the input tokens of a batch; run() writes its scores for the samples of a cohort."""
+
+    # The samples go into <output_dir>/<name>_<target>
+    name: str
+    attn_implementation: Optional[str] = None
+
+    def setup(self, model, cehrgpt_args, output_dir: Path) -> None:
+        """Once, before the first batch."""
+        self.model = model
+        self.target = cehrgpt_args.explain_target
+
+    def explain(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        """
+        The columns of a batch: (batch, T) scores of the tokens or a (batch,) value of the samples.
+
+        importance and baseline_importance are required, any other column is saved as it is.
+        """
+        raise NotImplementedError
+
+    def finish(self, output_folder: Path) -> None:
+        """Once, after the samples and the summaries are written."""
+
+
+def run(explainer: Explainer) -> None:
+    """Explains the samples of a cohort with the explainer into <output_dir>/<name>_<target>."""
+    method = explainer.name
     cehrgpt_args, data_args, model_args, training_args = parse_runner_args()
     if cehrgpt_args.gpu_ids:
         # CUDA has not been initialized yet, so this pins the first of the requested GPUs
         os.environ["CUDA_VISIBLE_DEVICES"] = resolve_gpu_ids(cehrgpt_args.gpu_ids)[0]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    target = cehrgpt_args.attention_rollout_target
+    target = cehrgpt_args.explain_target
     output_folder = Path(training_args.output_dir) / f"{method}_{target}"
     info_file = output_folder / f"{method}_info.json"
 
@@ -217,7 +248,7 @@ def run(method: str, attn_implementation: Optional[str], build_explainer) -> Pat
     cehrgpt_model = (
         CEHRGPT2LMHeadModel.from_pretrained(
             model_args.model_name_or_path,
-            attn_implementation=attn_implementation,
+            attn_implementation=explainer.attn_implementation,
             torch_dtype=get_torch_dtype(model_args.torch_dtype),
         )
         .eval()
@@ -250,17 +281,12 @@ def run(method: str, attn_implementation: Optional[str], build_explainer) -> Pat
         include_demographics=cehrgpt_args.include_demographics,
         add_linear_prob_token=cehrgpt_args.add_random_token,
     )
-    num_probe_layers = (
-        len(cehrgpt_model.linear_prob.linear_prob)
-        if target == "global" and cehrgpt_model.linear_prob is not None
-        else 0
-    )
     info = {
         "target": target,
         "model_name_or_path": os.path.abspath(os.path.expanduser(model_args.model_name_or_path)),
         "max_length": data_collator.max_length,
         "num_decoder_layers": len(cehrgpt_model.cehrgpt.h),
-        "num_probe_layers": num_probe_layers,
+        "num_probe_layers": num_probe_layers_of(cehrgpt_model, target),
     }
     # A run adds to the samples that are saved, so they must come from the same model and length
     if info_file.exists() and not info.items() <= json.loads(info_file.read_text()).items():
@@ -277,8 +303,8 @@ def run(method: str, attn_implementation: Optional[str], build_explainer) -> Pat
         splits["test"] = processed_dataset["test"]
     splits = select_samples(
         splits,
-        cehrgpt_args.attention_rollout_subject_id,
-        cehrgpt_args.attention_rollout_max_samples,
+        cehrgpt_args.explain_subject_id,
+        cehrgpt_args.explain_max_samples,
         training_args.seed,
     )
     # What this run selected, saved or not: the summary of a cohort run is over these
@@ -292,7 +318,7 @@ def run(method: str, attn_implementation: Optional[str], build_explainer) -> Pat
     output_folder.mkdir(parents=True, exist_ok=True)
     if not info_file.exists():
         info_file.write_text(json.dumps(info, indent=2))
-    explain = build_explainer(cehrgpt_model, target, num_probe_layers, Path(training_args.output_dir))
+    explainer.setup(cehrgpt_model, cehrgpt_args, Path(training_args.output_dir))
     num_samples = {}
     for split, dataset in splits.items():
         split_folder = output_folder / split
@@ -306,12 +332,12 @@ def run(method: str, attn_implementation: Optional[str], build_explainer) -> Pat
             collate_fn=data_collator,
             pin_memory=training_args.dataloader_pin_memory,
         )
-        write_rollout(cehrgpt_model, cehrgpt_tokenizer, data_loader, explain, split_folder)
+        write_samples(cehrgpt_model, cehrgpt_tokenizer, data_loader, explainer.explain, split_folder)
         # The samples of some subjects are no summary of a cohort: the one that is there is left
-        if cehrgpt_args.attention_rollout_subject_id:
+        if cehrgpt_args.explain_subject_id:
             continue
         # Without the prompt, the importance and baseline of the rest are renormalized to sum to 1
-        skip = DEMOGRAPHIC_PROMPT_SIZE if cehrgpt_args.attention_rollout_exclude_prompt else 0
+        skip = DEMOGRAPHIC_PROMPT_SIZE if cehrgpt_args.explain_exclude_prompt else 0
         aggregator = ConceptImportanceAggregator()
         for file in glob.glob(str(split_folder / "*.parquet")):
             for row in pd.read_parquet(file).itertuples():
@@ -329,7 +355,7 @@ def run(method: str, attn_implementation: Optional[str], build_explainer) -> Pat
         aggregator.to_frame().to_csv(output_folder / f"{split}_concept_importance{suffix}.csv", index=False)
         num_samples[split] = aggregator.num_samples
 
-    if not cehrgpt_args.attention_rollout_subject_id:
+    if not cehrgpt_args.explain_subject_id:
         info_file.write_text(json.dumps({**info, "num_samples": num_samples}, indent=2))
+    explainer.finish(output_folder)
     LOG.info("The %s is in %s", method, output_folder)
-    return output_folder
