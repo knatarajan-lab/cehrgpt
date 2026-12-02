@@ -29,7 +29,7 @@ from cehrgpt.runners.data_utils import get_torch_dtype
 from cehrgpt.runners.gpt_runner_util import parse_runner_args
 from cehrgpt.runners.multi_gpu_util import resolve_gpu_ids
 from cehrgpt.tokenization.tokenization_cehrgpt import CehrGptTokenizer
-from cehrgpt.tools.linear_prob.attention_rollout import (
+from cehrgpt.explainability.attention_rollout import (
     compute_token_importance,
     uniform_attention_baseline,
 )

@@ -3,8 +3,8 @@ import unittest
 
 import torch
 
-from cehrgpt.tools.linear_prob import attention_rollout as ar
-from cehrgpt.tools.linear_prob import compute_attention_rollout as tool
+from cehrgpt.explainability import attention_rollout as ar
+from cehrgpt.explainability import compute_attention_rollout as tool
 from tests.unit_tests.models.motor_tte_loss_test import build_model
 
 
