@@ -470,6 +470,13 @@ class CehrGPTArguments:
             "of every sample, the rest renormalized, into *_concept_importance_no_prompt.csv"
         },
     )
+    gradient_attribution_check_parity: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "compute_gradient_attribution: compare the probabilities of the probe in torch with its "
+            "saved test predictions, and fail when they are apart"
+        },
+    )
     add_random_token: Optional[bool] = dataclasses.field(
         default=False,
         metadata={
