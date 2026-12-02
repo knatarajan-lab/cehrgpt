@@ -144,9 +144,8 @@ class TrainFeatureSetsTest(unittest.TestCase):
         train.main(make_args(self.root))
         for folder in ("logistic", "logistic_global", "logistic_local"):
             self.assertTrue((self.root / folder / "test_predictions" / "predictions.parquet").exists(), folder)
-        self.assertTrue((self.root / "feature_processor.pickle").exists())
-        self.assertTrue((self.root / "feature_processor_global.pickle").exists())
-        self.assertTrue((self.root / "feature_processor_local.pickle").exists())
+        for folder in ("logistic", "logistic_global", "logistic_local"):
+            self.assertTrue((self.root / folder / "feature_processor.pickle").exists(), folder)
         concatenated, global_, local = (metrics_of(self.root, f) for f in ("logistic", "logistic_global", "logistic_local"))
         self.assertGreater(global_["roc_auc"], 0.9)
         self.assertLess(local["roc_auc"], 0.65)  # noise only

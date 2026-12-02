@@ -69,7 +69,7 @@ class BlockwiseTest(unittest.TestCase):
             model = pickle.load(f)
         self.assertEqual(model.coef_.shape[1], 2 * HIDDEN)
         self.assertEqual(model.local_scale_, metrics["local_scale"])
-        self.assertTrue((self.root / "feature_processor_blockwise.pickle").exists())
+        self.assertTrue((self.root / "logistic_blockwise" / "feature_processor.pickle").exists())
 
     def test_a_scale_of_zero_is_the_global_features_alone(self):
         self.combined(informative=slice(0, HIDDEN))
