@@ -22,6 +22,7 @@ from tqdm import tqdm
 from transformers.utils import logging
 
 from cehrgpt.data.hf_cehrgpt_dataset_collator import CehrGptDataCollator
+from cehrgpt.gpt_utils import DEMOGRAPHIC_PROMPT_SIZE
 from cehrgpt.models.hf_cehrgpt import CEHRGPT2LMHeadModel
 from cehrgpt.models.special_tokens import LINEAR_PROB_TOKEN, RANDOM_TOKEN
 from cehrgpt.runners.data_utils import get_torch_dtype
@@ -261,12 +262,21 @@ def main():
         # The samples of some subjects are no summary of a cohort: the one that is there is left
         if cehrgpt_args.attention_rollout_subject_id:
             continue
+        # Without the prompt, the importance and baseline of the rest are renormalized to sum to 1
+        skip = DEMOGRAPHIC_PROMPT_SIZE if cehrgpt_args.attention_rollout_exclude_prompt else 0
         aggregator = ConceptImportanceAggregator()
         for file in glob.glob(str(split_folder / "*.parquet")):
             for row in pd.read_parquet(file).itertuples():
                 if (row.subject_id, int(row.prediction_time_posix)) in selected[split]:
-                    aggregator.add(row.concept_ids, row.importance, row.baseline_importance, row.boolean_value)
-        aggregator.to_frame().to_csv(output_folder / f"{split}_concept_importance.csv", index=False)
+                    importance, baseline = row.importance[skip:], row.baseline_importance[skip:]
+                    aggregator.add(
+                        row.concept_ids[skip:],
+                        importance / importance.sum(),
+                        baseline / baseline.sum(),
+                        row.boolean_value,
+                    )
+        suffix = "_no_prompt" if skip else ""
+        aggregator.to_frame().to_csv(output_folder / f"{split}_concept_importance{suffix}.csv", index=False)
         num_samples[split] = aggregator.num_samples
 
     if not cehrgpt_args.attention_rollout_subject_id:
