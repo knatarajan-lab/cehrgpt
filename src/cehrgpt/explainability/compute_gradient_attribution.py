@@ -9,7 +9,7 @@ import glob
 
 import pandas as pd
 
-from cehrgpt.explainability.compute_attention_rollout import run
+from cehrgpt.explainability.cohort_runner import run
 from cehrgpt.explainability.gradient_attribution import input_x_gradient, load_probe
 
 

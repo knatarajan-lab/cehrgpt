@@ -21,6 +21,7 @@ from cehrgpt.models.pretrained_embeddings import (
     PRETRAINED_EMBEDDING_VECTOR_FILE_NAME,
 )
 from cehrgpt.runners.hf_cehrgpt_pretrain_runner import main as train_main
+from cehrgpt.explainability import cohort_runner
 from cehrgpt.explainability import compute_attention_rollout as rollout
 from cehrgpt.tools.linear_prob import compute_cehrgpt_features as cf
 from cehrgpt.tools.linear_prob.feature_io import read_feature_info
@@ -212,7 +213,7 @@ class LinearProbMultiWorkerIntegrationTest(unittest.TestCase):
             "--attention_rollout_max_samples", "6",
         ]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(
-            rollout,
+            cohort_runner,
             "_load_or_create_prepared_dataset",
             lambda *a, **k: (self.processed, a[-1], self.model_folder, None),
         ):
