@@ -11,7 +11,8 @@ predicted_boolean_probability of a linear probing or a zero-shot run.
 Usage:
     python -m cehrgpt.tools.precision_at_top_n \
         --predictions <output_dir>/logistic/test_predictions \
-        --output_file <output_dir>/logistic/precision_at_top_n.json
+        --output_file <output_dir>/logistic/precision_at_top_n.json \
+        --plot_file <output_dir>/logistic/score_distribution.png
 """
 
 import argparse
@@ -40,6 +41,45 @@ def precision_at_top_percents(
     return result
 
 
+def plot_score_distribution(
+    y: Sequence[int], score: Sequence[float], plot_file: str, bins: int = 50
+) -> None:
+    """
+    Save the predicted probabilities of the cases and of the controls as an image.
+
+    The top panel is a histogram per group, the bottom panel one dot per prediction.
+    """
+    import matplotlib.pyplot as plt
+
+    y, score = np.asarray(y), np.asarray(score, dtype=float)
+    edges = np.linspace(score.min(), score.max(), bins + 1)
+    # The height of the dots carries no information, it only spreads them out
+    jitter = np.random.default_rng(0).random(len(y))
+    fig, (hist_ax, dot_ax) = plt.subplots(2, 1, figsize=(8, 7), sharex=True)
+    # The controls first, so the fewer cases are drawn on top of them
+    for label, name, color in ((0, "Controls", "#257de0"), (1, "Cases", "#f47230")):
+        group = y == label
+        # Density, because the controls far outnumber the cases
+        hist_ax.hist(
+            score[group],
+            bins=edges,
+            density=True,
+            alpha=0.6,
+            color=color,
+            label=f"{name} (n={group.sum():,})",
+        )
+        dot_ax.scatter(score[group], jitter[group], s=4, alpha=0.6, color=color, lw=0)
+    hist_ax.set_ylabel("Density")
+    hist_ax.spines[["top", "right"]].set_visible(False)
+    hist_ax.legend(frameon=False)
+    dot_ax.set_xlabel("Predicted probability")
+    dot_ax.set_ylabel("One dot per prediction")
+    dot_ax.set_yticks([])
+    Path(plot_file).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(plot_file, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
 def create_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Precision among the top n% of the predictions"
@@ -61,6 +101,10 @@ def create_arg_parser() -> argparse.ArgumentParser:
         default=[1, 5, 10],
         help="The top n%% of the predictions to compute the precision of",
     )
+    parser.add_argument(
+        "--plot_file",
+        help="Save the score distributions of the cases and the controls to this image (optional)",
+    )
     return parser
 
 
@@ -78,6 +122,9 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         output_file.parent.mkdir(parents=True, exist_ok=True)
         output_file.write_text(json.dumps(result, indent=2))
         print(f"Wrote {output_file}")
+    if args.plot_file:
+        plot_score_distribution(y, score, args.plot_file)
+        print(f"Wrote {args.plot_file}")
     return result
 
 
