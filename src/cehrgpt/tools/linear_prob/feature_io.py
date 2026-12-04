@@ -41,7 +41,8 @@ class AsyncParquetWriter:
     def _write(df: pd.DataFrame, path: Path) -> None:
         # A process killed while writing leaves the hidden temporary file, not half a parquet file
         temporary = path.with_name(f".{path.name}.tmp")
-        df.to_parquet(temporary)
+        # Dictionary encoding inflates small files of unique floats by about 50%.
+        df.to_parquet(temporary, use_dictionary=False, compression="zstd")
         temporary.replace(path)
 
     def flush(self) -> None:
