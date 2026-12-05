@@ -19,11 +19,11 @@ import argparse
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 import numpy as np
 
-from cehrgpt.tools.bootstrap_ci import read_predictions
+from cehrgpt.tools.bootstrap_ci import compute_metrics, read_predictions
 
 
 def precision_at_top_percents(
@@ -42,7 +42,12 @@ def precision_at_top_percents(
 
 
 def plot_score_distribution(
-    y: Sequence[int], score: Sequence[float], plot_file: str, bins: int = 50
+    y: Sequence[int],
+    score: Sequence[float],
+    plot_file: str,
+    title: Optional[str] = None,
+    metrics: Optional[str] = None,
+    bins: int = 50,
 ) -> None:
     """
     Save the predicted probabilities of the cases and of the controls as an image.
@@ -69,6 +74,10 @@ def plot_score_distribution(
             label=f"{name} (n={group.sum():,})",
         )
         dot_ax.scatter(score[group], jitter[group], s=4, alpha=0.6, color=color, lw=0)
+    if title:
+        fig.suptitle(title, y=0.96)
+    if metrics:
+        hist_ax.set_title(metrics, fontsize=9)
     hist_ax.set_ylabel("Density")
     hist_ax.spines[["top", "right"]].set_visible(False)
     hist_ax.legend(frameon=False)
@@ -105,6 +114,9 @@ def create_arg_parser() -> argparse.ArgumentParser:
         "--plot_file",
         help="Save the score distributions of the cases and the controls to this image (optional)",
     )
+    parser.add_argument(
+        "--plot_title", help="The title of the plot, e.g. the task (optional)"
+    )
     return parser
 
 
@@ -123,7 +135,17 @@ def main(args: argparse.Namespace) -> Dict[str, Any]:
         output_file.write_text(json.dumps(result, indent=2))
         print(f"Wrote {output_file}")
     if args.plot_file:
-        plot_score_distribution(y, score, args.plot_file)
+        roc_auc, pr_auc = compute_metrics(y, score)
+        precisions = ", ".join(
+            f"{percent:g}%: {100 * result[f'top_{percent:g}%']['precision']:.1f}%"
+            for percent in args.top_percents
+        )
+        metrics = (
+            f"ROC-AUC {roc_auc:.3f}   PR-AUC {pr_auc:.3f}   "
+            f"Prevalence {100 * result['prevalence']:.1f}%\n"
+            f"Precision at top {precisions}"
+        )
+        plot_score_distribution(y, score, args.plot_file, args.plot_title, metrics)
         print(f"Wrote {args.plot_file}")
     return result
 
