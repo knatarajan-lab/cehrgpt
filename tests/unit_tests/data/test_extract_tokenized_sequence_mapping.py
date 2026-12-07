@@ -452,3 +452,22 @@ class IsAttMaskTest(unittest.TestCase):
         from cehrgpt.data.hf_cehrgpt_dataset_mapping import _is_att_mask
 
         self.assertEqual(_is_att_mask(np.asarray([], dtype=object)).tolist(), [])
+
+
+class TestCutInsideAVisit(unittest.TestCase):
+    def test_no_token_after_the_prediction_time(self):
+        # The tokens that close a visit carry the midnight of its date and follow its timed events
+        concept_ids = ["year:2000", "age:50", "8507", "Race/0", "[VS]", "lab1", "lab2", "cond1", "discharge", "[VE]"]
+        epoch_times = [EP_2000] * 5 + [EP_2000 + 9 * 3600, EP_2000 + 11 * 3600] + [EP_2000] * 3
+        record = {
+            "person_id": PERSON_ID,
+            "concept_ids": concept_ids,
+            "input_ids": list(range(10)),
+            "epoch_times": epoch_times,
+            "ages": [50] * 10,
+            "concept_value_masks": [0] * 10,
+        }
+        mapping = _make_mapping(observation_window=0, index_date=datetime.datetime(2000, 1, 1, 10))
+        result = mapping.transform(record)
+        # 10:00 is between lab1 (9:00) and lab2 (11:00): the visit is cut after lab1
+        self.assertEqual(list(result["concept_ids"][0])[4:], ["[VS]", "lab1"])

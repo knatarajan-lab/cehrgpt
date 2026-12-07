@@ -789,6 +789,9 @@ class ExtractTokenizedSequenceDataMapping:
 
         # epoch_times for non-demographic tokens, used as fallback when [VS] is absent.
         non_demo_epoch_times = epoch_times[DEMOGRAPHIC_PROMPT_SIZE:]
+        # The tokens that close a visit carry the midnight of its date and follow its timed events, so the
+        # times are not sorted. The running maximum is, and it first exceeds a time at the first later token.
+        latest_epoch_times = np.maximum.accumulate(non_demo_epoch_times)
 
         batched_samples: Dict[str, list] = defaultdict(list)
         for feature_extraction_start, index_date, label in prediction_start_end_times:
@@ -808,8 +811,10 @@ class ExtractTokenizedSequenceDataMapping:
                 if obs_start_idx >= seq_length:
                     continue  # No tokens within the observation window.
 
-            # O(log n): find the last token whose epoch_time <= index_date.
-            obs_end_idx = int(np.searchsorted(epoch_times, index_date, side="right")) - 1
+            # O(log n): find the last token before the first token that is later than index_date.
+            obs_end_idx = (
+                int(np.searchsorted(latest_epoch_times, index_date, side="right")) - 1 + DEMOGRAPHIC_PROMPT_SIZE
+            )
             if obs_end_idx < DEMOGRAPHIC_PROMPT_SIZE:
                 continue
 
