@@ -22,13 +22,6 @@ class CehrGPTArguments:
             "help": "The path to the tokenized dataset created for the full population"
         },
     )
-    cut_at_visit_end: Optional[bool] = dataclasses.field(
-        default=False,
-        metadata={
-            "help": "With tokenized_full_dataset_path: cut a cohort sequence at the last [VE] before the "
-            "prediction time. A sequence without one is cut at the prediction time."
-        },
-    )
     allow_missing_tokenized_persons: Optional[bool] = dataclasses.field(
         default=False,
         metadata={
