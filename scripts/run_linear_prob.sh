@@ -38,6 +38,9 @@ usage() {
     echo "                                 Global and local need the features combined (the default). The"
     echo "                                 concatenated features are written to <cohort>/<model_name>/logistic/,"
     echo "                                 the others to logistic_global/ and logistic_local/ next to it"
+    echo "  --regression                   The cohorts are regression tasks: a linear regression is trained on the"
+    echo "                                 numerical_value of the labels in --cohort_folder and scored by R2"
+    echo "                                 (linear*/ instead of logistic*/)"
     echo "  --local_block_scales=LIST      Also train the blockwise model (logistic_blockwise/) on combined features: the"
     echo "                                 local features are tried at each of these scales, comma separated"
     echo "                                 (default: 0,0.25,0.5,1; none to turn it off)"
@@ -81,6 +84,7 @@ DISABLE_COMBINE_GLOBAL_LOCAL="false"
 FEATURE_SETS=""
 LOCAL_BLOCK_SCALES="0,0.25,0.5,1"
 SKIP_FEATURE_EXTRACTION="false"
+REGRESSION="false"
 ADD_RANDOM_TOKEN="false"
 INCLUDE_DEMOGRAPHICS="true"
 REFRESH_PROCESSED_DATASET="false"
@@ -180,6 +184,9 @@ for arg in "$@"; do
             ;;
         --dataloader_prefetch_factor=*)
             DATALOADER_PREFETCH_FACTOR="${arg#*=}"
+            ;;
+        --regression)
+            REGRESSION="true"
             ;;
         --allow_missing_tokenized_persons)
             ALLOW_MISSING_TOKENIZED_PERSONS="true"
@@ -335,6 +342,13 @@ done
 # local features of combined features to logistic_global/ and logistic_local/. feature_info.json, which the
 # extraction writes, tells whether the features were combined and whether the model has a separate global state.
 required_result_dirs() {
+    if [ "$REGRESSION" = "true" ]; then
+        logistic_result_dirs "$1" | sed 's/^logistic/linear/'
+    else
+        logistic_result_dirs "$1"
+    fi
+}
+logistic_result_dirs() {
     info="$1/feature_info.json"
     combined="false"
     if [ -f "$info" ] && grep -q '"local"' "$info"; then
@@ -601,23 +615,38 @@ while read -r cohort_name; do
 
     # Step 2: Model training
     BLOCKWISE_ARGS=""
-    if required_result_dirs "$output_dir" | grep -q logistic_blockwise; then
+    if required_result_dirs "$output_dir" | grep -q _blockwise; then
         BLOCKWISE_ARGS="--local_block_scales $LOCAL_BLOCK_SCALES_ARGS"
     fi
     log "Starting model training for $cohort_name..."
     log "Command: python -u -m cehrgpt.tools.linear_prob.train_with_cehrgpt_features --features_data_dir $output_dir --output_dir $output_dir --report_to $REPORT_TO --feature_sets ${FEATURE_SETS_ARGS:-all} $BLOCKWISE_ARGS"
 
     # shellcheck disable=SC2086 -- the feature sets and the scales are separate words
-    python -u -m cehrgpt.tools.linear_prob.train_with_cehrgpt_features \
-        --features_data_dir "$output_dir" \
-        --output_dir "$output_dir" \
-        --report_to "$REPORT_TO" \
-        --feature_sets ${FEATURE_SETS_ARGS:-all} $BLOCKWISE_ARGS \
-        >> "$cohort_log" 2>&1
+    if [ "$REGRESSION" = "true" ]; then
+        python -u -m cehrgpt.tools.linear_prob.train_regression \
+            --features_data_dir "$output_dir" \
+            --output_dir "$output_dir" \
+            --labels "$COHORT_FOLDER/$cohort_name" \
+            --feature_sets ${FEATURE_SETS_ARGS:-all} $BLOCKWISE_ARGS \
+            >> "$cohort_log" 2>&1
+    else
+        python -u -m cehrgpt.tools.linear_prob.train_with_cehrgpt_features \
+            --features_data_dir "$output_dir" \
+            --output_dir "$output_dir" \
+            --report_to "$REPORT_TO" \
+            --feature_sets ${FEATURE_SETS_ARGS:-all} $BLOCKWISE_ARGS \
+            >> "$cohort_log" 2>&1
+    fi
 
     model_training_status=$?
     if [ $model_training_status -ne 0 ]; then
         log "ERROR: Model training failed for $cohort_name. Check $cohort_log for details."
+        continue
+    fi
+
+    # meds-evaluation scores binary predictions only
+    if [ "$REGRESSION" = "true" ]; then
+        log "Successfully completed processing for $cohort_name"
         continue
     fi
 
