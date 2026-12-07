@@ -722,6 +722,7 @@ class ExtractTokenizedSequenceDataMapping:
         person_index_date_map: Dict[int, List[Dict[str, Any]]],
         observation_window: int = 0,
         tokenizer: Optional["CehrGptTokenizer"] = None,
+        cut_at_visit_end: bool = False,
     ):
         # datasets pickles this object once per Map job and hashes it for the cache fingerprint.
         # A dict of 1M persons, each holding a list of dicts with datetimes, takes tens of seconds
@@ -735,6 +736,7 @@ class ExtractTokenizedSequenceDataMapping:
             else 0
         )
         self._tokenizer = tokenizer
+        self._cut_at_visit_end = cut_at_visit_end
 
     def transform(self, record: Dict[str, Any]) -> Dict[str, Any]:
         person_id = record["person_id"]
@@ -786,6 +788,7 @@ class ExtractTokenizedSequenceDataMapping:
         vs_indices = vs_indices[vs_indices >= DEMOGRAPHIC_PROMPT_SIZE]
         vs_epoch_times = epoch_times[vs_indices]  # sorted because epoch_times is sorted
         has_vs_tokens = len(vs_indices) > 0
+        ve_indices = np.where(concept_ids_arr == "[VE]")[0]
 
         # epoch_times for non-demographic tokens, used as fallback when [VS] is absent.
         non_demo_epoch_times = epoch_times[DEMOGRAPHIC_PROMPT_SIZE:]
@@ -825,6 +828,12 @@ class ExtractTokenizedSequenceDataMapping:
                 if len(non_att) == 0:
                     continue
                 obs_end_idx = obs_start_idx + int(non_att[-1])
+
+            if self._cut_at_visit_end:
+                # Move back to the last [VE] of the slice; a slice without one keeps its cut
+                ve_pos = int(np.searchsorted(ve_indices, obs_end_idx, side="right")) - 1
+                if ve_pos >= 0 and ve_indices[ve_pos] >= obs_start_idx:
+                    obs_end_idx = int(ve_indices[ve_pos])
 
             if obs_end_idx < obs_start_idx:
                 continue
