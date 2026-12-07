@@ -55,6 +55,8 @@ def prepare_finetune_dataset(
     cehrgpt_args: CehrGPTArguments,
     cache_file_collector: Optional[CacheFileCollector] = None,
 ) -> DatasetDict:
+    if cehrgpt_args.cut_at_visit_end:
+        raise ValueError("cut_at_visit_end requires tokenized_full_dataset_path")
     # If the data is in the MEDS format, we need to convert it to the CEHR-BERT format
     if data_args.is_data_in_meds:
         meds_extension_path = get_meds_extension_path(
@@ -369,8 +371,10 @@ def _cohort_prepared_ds_name(
         os.path.expanduser(cehrgpt_args.tokenized_full_dataset_path)
     )
     full_dataset_hash = hashlib.md5(full_dataset_path.encode("utf-8")).hexdigest()[:8]
+    # Only added when the option is on, so the slices made without it keep their name
+    ve_name = "_ve" if cehrgpt_args.cut_at_visit_end else ""
     return prepared_ds_path.with_name(
-        f"{prepared_ds_path.name}_obs{window_name}_{full_dataset_hash}"
+        f"{prepared_ds_path.name}_obs{window_name}{ve_name}_{full_dataset_hash}"
     )
 
 
@@ -573,7 +577,7 @@ def _cohort_persons_and_transform(
             f"got {type(tokenizer).__name__}"
         )
     transform = ExtractTokenizedSequenceDataMapping(
-        person_index_date_map, data_args.observation_window, tokenizer
+        person_index_date_map, data_args.observation_window, tokenizer, cehrgpt_args.cut_at_visit_end
     )
     return filtered_tokenized_dataset, transform
 
