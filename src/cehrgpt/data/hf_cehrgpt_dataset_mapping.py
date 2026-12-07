@@ -1,4 +1,5 @@
 import datetime
+import functools
 from collections import defaultdict
 from typing import Any, Dict, Generator, List, Optional, Tuple, Union
 
