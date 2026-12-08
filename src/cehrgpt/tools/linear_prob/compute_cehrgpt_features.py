@@ -472,7 +472,7 @@ def main():
         # data_folder/test_data_folder may not exist as separate train/test directories in
         # this mode (the train/test split comes from the pre-tokenized dataset instead), so
         # read demographics from cohort_folder, the same source extract_cohort_sequences uses.
-        # With MEDS data, data_folder is the MEDS reader, which is not a parquet folder.
+        # With MEDS data, data_folder is the MEDS dataset, whose parquet files are events.
         demographic_dirs = [data_args.cohort_folder]
     else:
         demographic_dirs = [data_args.data_folder, data_args.test_data_folder]
