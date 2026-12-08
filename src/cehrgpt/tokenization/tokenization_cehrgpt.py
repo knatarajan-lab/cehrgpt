@@ -1447,8 +1447,9 @@ class CehrGptTokenizer(PreTrainedTokenizer):
                 # counts for the tasks above it whatever its own domain
                 event_codes = allowed_motor_codes + [
                     t
-                    for t in get_allowed_motor_codes(list(vocab), data_args, None)
-                    if t not in motor_task_codes
+                    for t in vocab
+                    if is_clinical_event(t, data_args.is_data_in_meds)
+                    and t not in motor_task_codes
                     and motor_task_codes & ontology.get_all_parents(t)
                 ]
             motor_tte_statistics = compute_motor_tte_statistics(
