@@ -131,11 +131,17 @@ class Ontology:
         return self.concept_domain_map.get(str(concept_id), None)
 
     def _icd_code_without_padded_zero(self, code: str) -> Optional[str]:
-        """An ICD code padded with one 0 (R50.20) joins the ontology through the code without it (R50.2)."""
-        vocabulary = code.partition("/")[0]
-        if vocabulary in ("ICD10CM", "ICD10", "ICD9CM") and code.endswith("0"):
-            if code[:-1] in self.code_concept_id_map:
-                return code[:-1]
+        """An ICD code padded with zeros (R50.20, I10.00) joins the ontology through the code without them (R50.2, I10)."""
+        vocabulary, _, icd = code.partition("/")
+        if vocabulary not in ("ICD10CM", "ICD10", "ICD9CM", "ICD9Proc"):
+            return None
+        candidates = [code[:-1], code.removesuffix(".00")] if code.endswith("0") else []
+        if vocabulary == "ICD9CM" and icd.startswith("E") and icd[3:4] == ".":
+            # An ICD9 E code has four characters before the dot: E91.00 is E910.0
+            candidates.append(f"{vocabulary}/{icd[:3]}{icd[4:5]}.{icd[5:]}".rstrip("."))
+        for candidate in candidates:
+            if candidate in self.code_concept_id_map:
+                return candidate
         return None
 
     def _add_code_nodes(self, codes: Set[str]) -> None:
