@@ -347,6 +347,14 @@ class CehrGPTArguments:
             "help": "A flag to indicate whether we want to use motor_use_ontology"
         },
     )
+    motor_ancestor_tasks: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "With motor_use_ontology, an ontology ancestor of the dataset's concepts can be "
+            "a MOTOR task without occurring in the dataset itself. Its events are those of its "
+            "descendants. Only read when the tokenizer is trained"
+        },
+    )
     motor_sampling_probability: Optional[float] = dataclasses.field(
         default=0.0,
         metadata={"help": "A flag to indicate whether we want to use sample packing"},

@@ -1264,6 +1264,7 @@ class CehrGptTokenizer(PreTrainedTokenizer):
             apply_entropy_filter: bool = False,
             ontology: Optional[Ontology] = None,
             min_patient_count: int = 0,
+            motor_ancestor_tasks: bool = False,
     ):
         """
         Train a huggingface word level tokenizer.
@@ -1281,6 +1282,8 @@ class CehrGptTokenizer(PreTrainedTokenizer):
             apply_entropy_filter: also keep only the clinical tokens whose entropy is at least that
                 of a token that occurs in min_patient_count of the patients (as a share of the
                 dataset). It applies on top of min_patient_count.
+            motor_ancestor_tasks: with an ontology, an ancestor of the allowed codes can be a MOTOR
+                task without being a token of the dataset.
         """
         if min_patient_count is None:
             min_patient_count = 0
@@ -1398,6 +1401,7 @@ class CehrGptTokenizer(PreTrainedTokenizer):
         )
         att_tokenizer.train_from_iterator(sub_time_token_data, trainer=att_trainer)
 
+        all_concept_names = concept_name_mapping
         # Prune concept_name_mapping
         concept_name_mapping = {
             concept_id: concept_name_mapping[concept_id]
@@ -1428,11 +1432,23 @@ class CehrGptTokenizer(PreTrainedTokenizer):
             motor_tte_statistics = compute_motor_tte_statistics(
                 dataset, data_args, allowed_motor_codes, ontology
             )
+            motor_task_codes = set(allowed_motor_codes)
+            if motor_ancestor_tasks and ontology:
+                # The statistics above and the training labels already count an event of a code
+                # for all its ancestors, so an ancestor does not have to be a token to be a task
+                ancestors = set().union(
+                    *(ontology.get_all_parents(c) for c in allowed_motor_codes)
+                )
+                motor_task_codes.update(
+                    get_allowed_motor_codes(
+                        list(ancestors), data_args, ontology, measurement_concept_ids
+                    )
+                )
             motor_time_to_event_codes = []
             for concept_id, _ in sorted(
                     all_concept_code_entropies.items(), key=lambda t: t[1]
             ):
-                if concept_id not in allowed_motor_codes:
+                if concept_id not in motor_task_codes:
                     continue
                 tte_stats = motor_tte_statistics["task_tte_stats"][concept_id]
                 censor_stats = motor_tte_statistics["task_censor_stats"][concept_id]
@@ -1452,6 +1468,10 @@ class CehrGptTokenizer(PreTrainedTokenizer):
             LOG.info(
                 f"{len(motor_time_to_event_codes)} number of tasks have been added as MOTOR tasks"
             )
+            # A task that is not a token lost its name in the pruning above
+            for code in motor_time_to_event_codes:
+                if code in all_concept_names:
+                    concept_name_mapping[code] = all_concept_names[code]
             motor_task_info = {
                 "motor_event_times": motor_tte_statistics["motor_event_times"],
                 "task_tte_stats": motor_tte_statistics["task_tte_stats"],

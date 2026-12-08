@@ -164,6 +164,7 @@ def load_and_create_tokenizer(
             apply_entropy_filter=cehrgpt_args.apply_entropy_filter,
             ontology=ontology,
             min_patient_count=cehrgpt_args.min_patient_count,
+            motor_ancestor_tasks=cehrgpt_args.motor_ancestor_tasks,
         )
         LOG.info("Finished training the tokenizer ...")
         tokenizer.save_pretrained(tokenizer_abspath)
@@ -491,6 +492,8 @@ def main():
         raise RuntimeError(
             f"sample_packing is not supported when streaming is enabled, please set streaming to False"
         )
+    if cehrgpt_args.motor_ancestor_tasks and not cehrgpt_args.motor_use_ontology:
+        raise RuntimeError("motor_ancestor_tasks requires motor_use_ontology")
 
     if data_args.streaming:
         # This is for disabling the warning message https://github.com/huggingface/transformers/issues/5486
