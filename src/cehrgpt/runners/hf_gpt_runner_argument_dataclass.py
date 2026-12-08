@@ -355,6 +355,13 @@ class CehrGPTArguments:
             "descendants. Only read when the tokenizer is trained"
         },
     )
+    rebuild_motor_tasks: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "Compute the ontology and the MOTOR tasks of the existing tokenizer again and "
+            "stop. Its vocabularies and lab statistics stay, so the tokenized dataset stays valid"
+        },
+    )
     motor_sampling_probability: Optional[float] = dataclasses.field(
         default=0.0,
         metadata={"help": "A flag to indicate whether we want to use sample packing"},

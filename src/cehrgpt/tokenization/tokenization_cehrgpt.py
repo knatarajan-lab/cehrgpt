@@ -1282,6 +1282,7 @@ class CehrGptTokenizer(PreTrainedTokenizer):
             ontology: Optional[Ontology] = None,
             min_patient_count: int = 0,
             motor_ancestor_tasks: bool = False,
+            vocabulary: Optional[Set[str]] = None,
     ):
         """
         Train a huggingface word level tokenizer.
@@ -1301,6 +1302,8 @@ class CehrGptTokenizer(PreTrainedTokenizer):
                 dataset). It applies on top of min_patient_count.
             motor_ancestor_tasks: with an ontology, an ancestor of the allowed codes can be a MOTOR
                 task without being a token of the dataset.
+            vocabulary: the tokens of an existing tokenizer. They are kept instead of what the two
+                filters above would keep (see rebuild_motor_tasks).
         """
         if min_patient_count is None:
             min_patient_count = 0
@@ -1362,6 +1365,9 @@ class CehrGptTokenizer(PreTrainedTokenizer):
                 before - len(qualified_codes),
                 before,
             )
+
+        if vocabulary is not None:
+            qualified_codes = [k for k in original_concept_codes if k in vocabulary]
 
         # Create the tokenizer now
         LOG.info("Training the tokenizer for concepts")
@@ -1436,7 +1442,7 @@ class CehrGptTokenizer(PreTrainedTokenizer):
             allowed_motor_codes = get_allowed_motor_codes(
                 original_concept_codes, data_args, ontology, measurement_concept_ids
             )
-            if min_patient_count > 0:
+            if min_patient_count > 0 or vocabulary is not None:
                 # A token that was removed from the vocabulary must not be a task either, and a token
                 # that stayed only because it is a gender or race (the exemption above) is not a
                 # clinical event to predict
@@ -1541,6 +1547,26 @@ class CehrGptTokenizer(PreTrainedTokenizer):
             race_map,
             ontology,
         )
+
+    def rebuild_motor_tasks(self, *args, **kwargs) -> "CehrGptTokenizer":
+        """
+        Compute the ontology and the MOTOR tasks again, with the arguments of train_tokenizer.
+
+        The vocabularies and the lab statistics stay, so a dataset tokenized with them stays valid.
+        """
+        rebuilt = self.train_tokenizer(*args, vocabulary=set(self.get_vocab()), **kwargs)
+        # save_pretrained writes every file, so what is still on disk has to be read first
+        for group in self._lazy_files:
+            self._load_lazy_group(group)
+        self._motor_task_info = rebuilt._motor_task_info
+        self._motor_time_to_event_codes = rebuilt._motor_time_to_event_codes
+        self._motor_code_to_id_mapping = rebuilt._motor_code_to_id_mapping
+        self._ontology = rebuilt._ontology
+        self._concept_name_mapping = {
+            **self._concept_name_mapping,
+            **rebuilt._concept_name_mapping,
+        }
+        return self
 
     @classmethod
     def train_concept_tokenizer_from_counts(

@@ -105,7 +105,7 @@ def load_and_create_tokenizer(
 ) -> CehrGptTokenizer:
     # Try to load the pretrained tokenizer
     tokenizer_abspath = os.path.expanduser(model_args.tokenizer_name_or_path)
-    if not tokenizer_exists(tokenizer_abspath):
+    if cehrgpt_args.rebuild_motor_tasks or not tokenizer_exists(tokenizer_abspath):
         if (
             cehrgpt_args.include_motor_time_to_event
             and cehrgpt_args.motor_use_ontology
@@ -151,7 +151,13 @@ def load_and_create_tokenizer(
         train_val_dataset = datasets.concatenate_datasets(
             [dataset["train"], dataset["validation"]]
         )
-        tokenizer = CehrGptTokenizer.train_tokenizer(
+        # rebuild_motor_tasks: an existing tokenizer keeps its vocabularies and lab statistics
+        train_tokenizer = (
+            CehrGptTokenizer.from_pretrained(tokenizer_abspath).rebuild_motor_tasks
+            if tokenizer_exists(tokenizer_abspath)
+            else CehrGptTokenizer.train_tokenizer
+        )
+        tokenizer = train_tokenizer(
             train_val_dataset,
             concept_name_mapping,
             data_args,
@@ -495,6 +501,8 @@ def main():
         )
     if cehrgpt_args.motor_ancestor_tasks and not cehrgpt_args.motor_use_ontology:
         raise RuntimeError("motor_ancestor_tasks requires motor_use_ontology")
+    if cehrgpt_args.rebuild_motor_tasks and not cehrgpt_args.include_motor_time_to_event:
+        raise RuntimeError("rebuild_motor_tasks requires include_motor_time_to_event")
 
     if data_args.streaming:
         # This is for disabling the warning message https://github.com/huggingface/transformers/issues/5486
@@ -507,6 +515,23 @@ def main():
 
     processed_dataset: Optional[DatasetDict] = None
     cache_file_collector = CacheFileCollector()
+
+    if cehrgpt_args.rebuild_motor_tasks:
+        # Needs the data as it was before tokenization, and stops here: a run without it trains
+        if is_main_process(training_args.local_rank):
+            if data_args.is_data_in_meds:
+                dataset = _load_meds_dataset(
+                    data_args, cehrgpt_args, training_args, cache_file_collector
+                )
+            else:
+                dataset = _load_parquet_dataset(data_args, cehrgpt_args, training_args)
+            load_and_create_tokenizer(
+                data_args=data_args,
+                model_args=model_args,
+                cehrgpt_args=cehrgpt_args,
+                dataset=dataset,
+            )
+        return
 
     if cehrgpt_args.tokenized_dataset_name:
         prepared_ds_path = Path(
