@@ -251,6 +251,8 @@ class OntologyPruningTest(unittest.TestCase):
         }
         ontology.all_parents_map = {}
         ontology.dataset_concept_ids = set()
+        ontology.concept_code_map = {}
+        ontology.code_concept_id_map = {}
         ontology.concept_vocabulary_map = {
             "100": "SNOMED",
             "200": "SNOMED",

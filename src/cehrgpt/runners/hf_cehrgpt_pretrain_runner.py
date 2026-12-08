@@ -130,7 +130,13 @@ def load_and_create_tokenizer(
 
             if cehrgpt_args.motor_use_ontology:
                 LOG.info("Creating ontology for MOTOR TTE predictions")
-                ontology = Ontology(cehrgpt_args.vocab_dir)
+                # The parent_codes of a MEDS dataset link its own codes to the vocabulary
+                code_metadata_path = os.path.join(
+                    os.path.expanduser(data_args.data_folder), "metadata", "codes.parquet"
+                )
+                if not (data_args.is_data_in_meds and os.path.exists(code_metadata_path)):
+                    code_metadata_path = None
+                ontology = Ontology(cehrgpt_args.vocab_dir, code_metadata_path)
                 train_val_dataset = datasets.concatenate_datasets(
                     [dataset["train"], dataset["validation"]]
                 )
