@@ -168,6 +168,7 @@ class CEHRGPTConfig(PretrainedConfig):
         freeze_cehrgpt_generation_model=False,
         linear_prob_n_layer=None,
         motor_head_on_decoder=False,
+        motor_ancestor_tasks=False,
         motor_tte_vocab_size=None,
         motor_time_to_event_weight=1.0,
         motor_num_time_pieces=16,
@@ -281,6 +282,8 @@ class CEHRGPTConfig(PretrainedConfig):
         # Ablation: put the MOTOR head on the decoder's final hidden state, next to the
         # language-model head, instead of on a cross-attention (linear probe) stack
         self.motor_head_on_decoder = motor_head_on_decoder
+        # Which of the tokenizer's MOTOR task lists the task head was trained on
+        self.motor_ancestor_tasks = motor_ancestor_tasks
         self.freeze_cehrgpt_generation_model = freeze_cehrgpt_generation_model
         if self.include_motor_time_to_event and not ve_token_id:
             raise RuntimeError(
