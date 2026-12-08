@@ -194,6 +194,8 @@ class ReadSubjectsTest(unittest.TestCase):
             pl.DataFrame(rows, schema=schema).write_parquet(path)
             subjects = list(read_subjects(path))
             second = list(read_subjects(path, [2]))
+            # subject 1 goes on in the next batch
+            self.assertEqual(list(read_subjects(path, batch_size=1)), subjects)
         self.assertEqual([subject.subject_id for subject in subjects], [1, 2])
         self.assertEqual(
             [tuple(e) for e in subjects[0].events], [(None, "Gender/F", None, None), (day, "LAB//1", 1.5, 7)]
