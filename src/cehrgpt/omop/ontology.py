@@ -187,6 +187,8 @@ class Ontology:
             batch_size=batch_size,
             remove_columns=concept_dataset.column_names,
             num_proc=num_proc,
+            # No cache file is left next to the dataset
+            keep_in_memory=True,
         )
         valid_concept_ids = set(mapped_dataset["unique_concept_ids"])
         self._add_code_nodes(valid_concept_ids)
