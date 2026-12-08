@@ -36,7 +36,7 @@ from cehrbert.data_generators.hf_data_generator.patient_block import (
 from cehrbert.med_extension.schema_extension import CehrBertPatient, Event, Visit
 from cehrbert.runners.hf_runner_argument_dataclass import DataTrainingArguments
 from datasets import Dataset, DatasetDict, Features, Sequence, Value
-from meds.schema import birth_code
+from meds.schema import birth_code, data_schema, data_subdirectory, subject_id_field, subject_splits_filepath
 from transformers.utils import logging
 
 from cehrgpt.data.meds_visit_rules import (
@@ -47,9 +47,10 @@ from cehrgpt.data.meds_visit_rules import (
 
 LOG = logging.get_logger("transformers")
 
-# the properties of an event that the visit builder reads
-EVENT_COLUMNS = ["time", "code", "numeric_value", "text_value", "unit", "visit_id", "table", "end"]
-Subject = collections.namedtuple("Subject", ["subject_id", "events"])
+# the MEDS columns of an event, and the properties outside the MEDS schema that the visit builder reads
+EVENT_COLUMNS = [name for name in data_schema().names if name != subject_id_field]
+EVENT_COLUMNS += ["text_value", "unit", "visit_id", "table", "end"]
+Subject = collections.namedtuple("Subject", [subject_id_field, "events"])
 
 
 def _column_values(column: pa.ChunkedArray) -> list:
@@ -74,16 +75,16 @@ def read_subjects(path: str, subject_ids=None) -> Iterator[Subject]:
     """The subjects of a MEDS shard (sorted by subject and time) with their events; only subject_ids if given."""
     file = pq.ParquetFile(path)
     columns = [column for column in EVENT_COLUMNS if column in file.schema_arrow.names]
-    table = file.read(columns=["subject_id"] + columns)
+    table = file.read(columns=[subject_id_field] + columns)
     if subject_ids is not None:
-        value_set = pa.array(subject_ids, table.schema.field("subject_id").type)
-        table = table.filter(pc.is_in(table.column("subject_id"), value_set=value_set))
+        value_set = pa.array(subject_ids, table.schema.field(subject_id_field).type)
+        table = table.filter(pc.is_in(table.column(subject_id_field), value_set=value_set))
     if len(table) == 0:
         return
     # a property that the dataset does not have raises AttributeError, as the visit builder expects
     event_type = collections.namedtuple("Event", columns)
     events = list(map(event_type._make, zip(*[_column_values(table.column(column)) for column in columns])))
-    ids = table.column("subject_id").to_numpy()
+    ids = table.column(subject_id_field).to_numpy()
     starts = [0, *(np.flatnonzero(ids[1:] != ids[:-1]) + 1), len(ids)]
     for start, end in zip(starts, starts[1:]):
         yield Subject(int(ids[start]), events[start:end])
@@ -91,8 +92,8 @@ def read_subjects(path: str, subject_ids=None) -> Iterator[Subject]:
 
 def get_subject_split(data_folder: str) -> Dict[str, List[int]]:
     """The subject ids of each split of the MEDS dataset."""
-    subject_split = pd.read_parquet(os.path.join(data_folder, "metadata/subject_splits.parquet"))
-    return {str(split): rows["subject_id"].tolist() for split, rows in subject_split.groupby("split")}
+    subject_split = pd.read_parquet(os.path.join(data_folder, subject_splits_filepath))
+    return {str(split): rows[subject_id_field].tolist() for split, rows in subject_split.groupby("split")}
 
 
 def generate_demographics_and_patient_blocks(
@@ -578,10 +579,11 @@ def _create_cehrgpt_data_from_meds(
             cohort[subject_id].append(row)
     # only the shards that hold one of the subjects go to the workers
     value_set = pa.array(subject_ids)
+    pattern = os.path.join(os.path.expanduser(data_args.data_folder), data_subdirectory, "**/*.parquet")
     shards = [
         path
-        for path in sorted(glob.glob(os.path.expanduser(data_args.data_folder) + "/data/**/*.parquet", recursive=True))
-        if pc.any(pc.is_in(pq.read_table(path, columns=["subject_id"]).column(0), value_set=value_set)).as_py()
+        for path in sorted(glob.glob(pattern, recursive=True))
+        if pc.any(pc.is_in(pq.read_table(path, columns=[subject_id_field]).column(0), value_set=value_set)).as_py()
     ]
     batch_func = functools.partial(
         _meds_to_cehrgpt_generator,
