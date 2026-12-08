@@ -130,6 +130,14 @@ class Ontology:
     def get_domain(self, concept_id: Union[str, int]) -> Optional[str]:
         return self.concept_domain_map.get(str(concept_id), None)
 
+    def _icd_code_without_padded_zero(self, code: str) -> Optional[str]:
+        """An ICD code padded with one 0 (R50.20) joins the ontology through the code without it (R50.2)."""
+        vocabulary = code.partition("/")[0]
+        if vocabulary in ("ICD10CM", "ICD10", "ICD9CM") and code.endswith("0"):
+            if code[:-1] in self.code_concept_id_map:
+                return code[:-1]
+        return None
+
     def _add_code_nodes(self, codes: Set[str]) -> None:
         """Give the VOCAB/code tokens of a MEDS dataset and their ancestors nodes of their own."""
         pending, seen = list(codes), set()
@@ -139,6 +147,13 @@ class Ontology:
                 continue
             seen.add(code)
             concept_id = self.code_concept_id_map.get(code)
+            if concept_id is None and code not in self.parents_map:
+                parent = self._icd_code_without_padded_zero(code)
+                if parent:
+                    self.parents_map[code] = {parent}
+                    self.concept_domain_map[code] = self.concept_domain_map[
+                        self.code_concept_id_map[parent]
+                    ]
             if concept_id is not None:
                 self.concept_domain_map[code] = self.concept_domain_map[concept_id]
                 self.concept_vocabulary_map[code] = self.concept_vocabulary_map[concept_id]
