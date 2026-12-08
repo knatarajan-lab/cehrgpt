@@ -162,6 +162,22 @@ class ComputeStatisticsTest(unittest.TestCase):
         self.assertEqual(counts(stats, "b"), (2, 2))
         self.assertAlmostEqual(stats["task_tte_time_stats"]["P"].mean(), 1.5)
 
+    def test_an_event_token_counts_for_its_ancestors_without_being_a_task(self):
+        # b is allowed, a only gives its events to P. From day 1 the next one is b on day 2, from
+        # day 3 it is a on day 5; with b alone P would be censored on day 3
+        args = DataTrainingArguments(
+            data_folder="x", dataset_prepared_path="y",
+            preprocessing_num_workers=1, preprocessing_batch_size=1,
+        )
+        stats = compute_motor_tte_statistics(
+            Dataset.from_list([PATIENT]), args, ["b"], ontology({"a": {"P"}, "b": {"P"}}), ["a", "b"]
+        )
+        self.assertEqual(counts(stats, "P"), (2, 0))
+        self.assertAlmostEqual(stats["task_tte_time_stats"]["P"].mean(), 1.5)
+        self.assertEqual(counts(stats, "b"), (1, 1))
+        # the times for the time bins stay those of the allowed code: b, a day after day 1
+        self.assertEqual(list(stats["motor_event_times"].samples), [1.0])
+
 
 if __name__ == "__main__":
     unittest.main()
