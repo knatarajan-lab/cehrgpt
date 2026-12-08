@@ -66,6 +66,7 @@ from cehrgpt.tokenization.tokenization_statistics import (
     compute_motor_tte_statistics,
     compute_statistics,
     get_allowed_motor_codes,
+    is_motor_event_code,
 )
 from cehrgpt.omop.ontology import Ontology
 
@@ -661,7 +662,9 @@ class CehrGptTokenizer(PreTrainedTokenizer):
         if self._ontology is None:
             if self.is_motor_time_to_event_code(concept_id):
                 motor_codes.append(concept_id)
-        else:
+        # As in the statistics, a token of another domain (a measurement below a procedure) is
+        # not an event of the tasks above it
+        elif is_motor_event_code(concept_id, self._ontology):
             motor_codes.extend(
                 [
                     p
