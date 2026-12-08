@@ -53,6 +53,13 @@ def get_dataset_len(dataset: Union[Dataset, IterableDataset]) -> int:
 NO_MATCHING_CONCEPT_ID = "0"
 
 
+def is_motor_event_code(concept: str, ontology: Ontology) -> bool:
+    """With an ontology, only a condition, procedure, drug, visit or death is a MOTOR event."""
+    return ontology.get_domain(concept) in [
+        "Condition", "Procedure", "Drug", "Visit"
+    ] or concept in [DEATH_TOKEN, death_code]
+
+
 def get_allowed_motor_codes(
         original_concept_codes: List[str],
         data_args: DataTrainingArguments,
@@ -66,13 +73,11 @@ def get_allowed_motor_codes(
         and is_clinical_event(concept_code, data_args.is_data_in_meds)
     ]
     if ontology:
-        allowed_motor_codes = []
-        for concept in filtered_original_concept_codes:
-            domain = ontology.get_domain(concept)
-            if domain and domain in ["Condition", "Procedure", "Drug", "Visit"]:
-                allowed_motor_codes.append(concept)
-            elif concept in [DEATH_TOKEN, death_code]:
-                allowed_motor_codes.append(concept)
+        allowed_motor_codes = [
+            concept
+            for concept in filtered_original_concept_codes
+            if is_motor_event_code(concept, ontology)
+        ]
     else:
         allowed_motor_codes = list(filtered_original_concept_codes)
 
@@ -650,13 +655,21 @@ def compute_statistics(
         else:
             all_concept_code_stats[concept_id] += count
 
+    # As in femr, the entropy takes the share of patients who have a code or a descendant of it.
+    # The sum above counts a patient once for every descendant they have
+    prevalence = all_concept_code_stats
+    if ontology is not None:
+        prevalence = {
+            concept_id: count / total
+            for concept_id, count in current["concept_patient_counts"].items()
+        }
     all_concept_code_entropies = collections.defaultdict(float)
-    for concept_id, weight in all_concept_code_stats.items():
+    for concept_id, weight in prevalence.items():
         baseline = (
             min(
                 [1]
                 + [
-                    all_concept_code_stats[parent]
+                    prevalence[parent]
                     for parent in ontology.get_parents(concept_id)
                 ]
             )

@@ -130,7 +130,13 @@ def load_and_create_tokenizer(
 
             if cehrgpt_args.motor_use_ontology:
                 LOG.info("Creating ontology for MOTOR TTE predictions")
-                ontology = Ontology(cehrgpt_args.vocab_dir)
+                # The parent_codes of a MEDS dataset link its own codes to the vocabulary
+                code_metadata_path = os.path.join(
+                    os.path.expanduser(data_args.data_folder), "metadata", "codes.parquet"
+                )
+                if not (data_args.is_data_in_meds and os.path.exists(code_metadata_path)):
+                    code_metadata_path = None
+                ontology = Ontology(cehrgpt_args.vocab_dir, code_metadata_path)
                 train_val_dataset = datasets.concatenate_datasets(
                     [dataset["train"], dataset["validation"]]
                 )
@@ -158,6 +164,7 @@ def load_and_create_tokenizer(
             apply_entropy_filter=cehrgpt_args.apply_entropy_filter,
             ontology=ontology,
             min_patient_count=cehrgpt_args.min_patient_count,
+            motor_ancestor_tasks=cehrgpt_args.motor_ancestor_tasks,
         )
         LOG.info("Finished training the tokenizer ...")
         tokenizer.save_pretrained(tokenizer_abspath)
@@ -485,6 +492,8 @@ def main():
         raise RuntimeError(
             f"sample_packing is not supported when streaming is enabled, please set streaming to False"
         )
+    if cehrgpt_args.motor_ancestor_tasks and not cehrgpt_args.motor_use_ontology:
+        raise RuntimeError("motor_ancestor_tasks requires motor_use_ontology")
 
     if data_args.streaming:
         # This is for disabling the warning message https://github.com/huggingface/transformers/issues/5486
