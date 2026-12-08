@@ -2,7 +2,7 @@ import hashlib
 import os
 from functools import partial
 from pathlib import Path
-from typing import Optional, Union
+from typing import Dict, Optional, Tuple, Union
 
 import datasets
 import numpy as np
@@ -97,6 +97,55 @@ def tokenizer_exists(tokenizer_name_or_path: str) -> bool:
         return False
 
 
+def load_concept_names_and_ontology(
+    data_args: DataTrainingArguments,
+    cehrgpt_args: CehrGPTArguments,
+    dataset: Union[Dataset, DatasetDict],
+) -> Tuple[Dict[str, str], Optional[Ontology]]:
+    """The concept names of vocab_dir and, with motor_use_ontology, the ontology of the dataset."""
+    if (
+        cehrgpt_args.include_motor_time_to_event
+        and cehrgpt_args.motor_use_ontology
+        and not cehrgpt_args.vocab_dir
+    ):
+        raise RuntimeError(
+            "The argument include_motor_time_to_event and motor_use_ontology are True, "
+            "but vocab_dir is not specified"
+        )
+
+    ontology: Optional[Ontology] = None
+    concept_name_mapping = {}
+    if cehrgpt_args.vocab_dir:
+        LOG.info("Loading concept data from disk at %s", cehrgpt_args.vocab_dir)
+        concept_pd = pd.read_parquet(
+            os.path.join(cehrgpt_args.vocab_dir, "concept")
+        )
+        for row in concept_pd.itertuples():
+            concept_name_mapping[str(getattr(row, "concept_id"))] = getattr(
+                row, "concept_name"
+            )
+
+        if cehrgpt_args.motor_use_ontology:
+            LOG.info("Creating ontology for MOTOR TTE predictions")
+            # The parent_codes of a MEDS dataset link its own codes to the vocabulary
+            code_metadata_path = os.path.join(
+                os.path.expanduser(data_args.data_folder), "metadata", "codes.parquet"
+            )
+            if not (data_args.is_data_in_meds and os.path.exists(code_metadata_path)):
+                code_metadata_path = None
+            ontology = Ontology(cehrgpt_args.vocab_dir, code_metadata_path)
+            train_val_dataset = datasets.concatenate_datasets(
+                [dataset["train"], dataset["validation"]]
+            )
+            ontology.prune_to_dataset(
+                train_val_dataset,
+                num_proc=data_args.preprocessing_num_workers,
+                batch_size=data_args.preprocessing_batch_size,
+                remove_ontologies={"SPL", "HemOnc", "LOINC"},
+            )
+    return concept_name_mapping, ontology
+
+
 def load_and_create_tokenizer(
     data_args: DataTrainingArguments,
     model_args: ModelArguments,
@@ -106,46 +155,9 @@ def load_and_create_tokenizer(
     # Try to load the pretrained tokenizer
     tokenizer_abspath = os.path.expanduser(model_args.tokenizer_name_or_path)
     if not tokenizer_exists(tokenizer_abspath):
-        if (
-            cehrgpt_args.include_motor_time_to_event
-            and cehrgpt_args.motor_use_ontology
-            and not cehrgpt_args.vocab_dir
-        ):
-            raise RuntimeError(
-                "The argument include_motor_time_to_event and motor_use_ontology are True, "
-                "but vocab_dir is not specified"
-            )
-
-        ontology: Optional[Ontology] = None
-        concept_name_mapping = {}
-        if cehrgpt_args.vocab_dir:
-            LOG.info("Loading concept data from disk at %s", cehrgpt_args.vocab_dir)
-            concept_pd = pd.read_parquet(
-                os.path.join(cehrgpt_args.vocab_dir, "concept")
-            )
-            for row in concept_pd.itertuples():
-                concept_name_mapping[str(getattr(row, "concept_id"))] = getattr(
-                    row, "concept_name"
-                )
-
-            if cehrgpt_args.motor_use_ontology:
-                LOG.info("Creating ontology for MOTOR TTE predictions")
-                # The parent_codes of a MEDS dataset link its own codes to the vocabulary
-                code_metadata_path = os.path.join(
-                    os.path.expanduser(data_args.data_folder), "metadata", "codes.parquet"
-                )
-                if not (data_args.is_data_in_meds and os.path.exists(code_metadata_path)):
-                    code_metadata_path = None
-                ontology = Ontology(cehrgpt_args.vocab_dir, code_metadata_path)
-                train_val_dataset = datasets.concatenate_datasets(
-                    [dataset["train"], dataset["validation"]]
-                )
-                ontology.prune_to_dataset(
-                    train_val_dataset,
-                    num_proc=data_args.preprocessing_num_workers,
-                    batch_size=data_args.preprocessing_batch_size,
-                    remove_ontologies={"SPL", "HemOnc", "LOINC"},
-                )
+        concept_name_mapping, ontology = load_concept_names_and_ontology(
+            data_args, cehrgpt_args, dataset
+        )
 
         LOG.info("Started training the tokenizer ...")
         train_val_dataset = datasets.concatenate_datasets(
