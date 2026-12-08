@@ -130,15 +130,12 @@ class Ontology:
     def get_domain(self, concept_id: Union[str, int]) -> Optional[str]:
         return self.concept_domain_map.get(str(concept_id), None)
 
-    def _closest_icd_code(self, code: str) -> Optional[str]:
-        """An ICD code that is not in the vocabulary (R50.20) joins through its closest shorter code (R50.2)."""
-        vocabulary, _, value = code.partition("/")
-        if vocabulary in ("ICD10CM", "ICD10", "ICD9CM"):
-            # A shorter ICD code is the parent category; three characters is the shortest one
-            for end in range(len(value) - 1, 2, -1):
-                parent = f"{vocabulary}/{value[:end].rstrip('.')}"
-                if parent in self.code_concept_id_map:
-                    return parent
+    def _icd_code_without_padded_zero(self, code: str) -> Optional[str]:
+        """An ICD code padded with one 0 (R50.20) joins the ontology through the code without it (R50.2)."""
+        vocabulary = code.partition("/")[0]
+        if vocabulary in ("ICD10CM", "ICD10", "ICD9CM") and code.endswith("0"):
+            if code[:-1] in self.code_concept_id_map:
+                return code[:-1]
         return None
 
     def _add_code_nodes(self, codes: Set[str]) -> None:
@@ -151,7 +148,7 @@ class Ontology:
             seen.add(code)
             concept_id = self.code_concept_id_map.get(code)
             if concept_id is None and code not in self.parents_map:
-                parent = self._closest_icd_code(code)
+                parent = self._icd_code_without_padded_zero(code)
                 if parent:
                     self.parents_map[code] = {parent}
                     self.concept_domain_map[code] = self.concept_domain_map[
