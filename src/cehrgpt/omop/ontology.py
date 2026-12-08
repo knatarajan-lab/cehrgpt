@@ -130,6 +130,17 @@ class Ontology:
     def get_domain(self, concept_id: Union[str, int]) -> Optional[str]:
         return self.concept_domain_map.get(str(concept_id), None)
 
+    def _closest_icd_code(self, code: str) -> Optional[str]:
+        """An ICD code that is not in the vocabulary (R50.20) joins through its closest shorter code (R50.2)."""
+        vocabulary, _, value = code.partition("/")
+        if vocabulary in ("ICD10CM", "ICD10", "ICD9CM"):
+            # A shorter ICD code is the parent category; three characters is the shortest one
+            for end in range(len(value) - 1, 2, -1):
+                parent = f"{vocabulary}/{value[:end].rstrip('.')}"
+                if parent in self.code_concept_id_map:
+                    return parent
+        return None
+
     def _add_code_nodes(self, codes: Set[str]) -> None:
         """Give the VOCAB/code tokens of a MEDS dataset and their ancestors nodes of their own."""
         pending, seen = list(codes), set()
@@ -139,6 +150,13 @@ class Ontology:
                 continue
             seen.add(code)
             concept_id = self.code_concept_id_map.get(code)
+            if concept_id is None and code not in self.parents_map:
+                parent = self._closest_icd_code(code)
+                if parent:
+                    self.parents_map[code] = {parent}
+                    self.concept_domain_map[code] = self.concept_domain_map[
+                        self.code_concept_id_map[parent]
+                    ]
             if concept_id is not None:
                 self.concept_domain_map[code] = self.concept_domain_map[concept_id]
                 self.concept_vocabulary_map[code] = self.concept_vocabulary_map[concept_id]
