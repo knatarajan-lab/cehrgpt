@@ -147,14 +147,13 @@ Configure MEDS-specific environment variables:
 ```bash
 export CEHR_GPT_MODEL_DIR=""    # CEHR-GPT model directory
 export MEDS_DIR=""              # MEDS data directory
-export MEDS_READER_DIR=""       # MEDS reader output directory
 ```
 
 ### Step 1: Create MIMIC MEDS Data
 
 Transform MIMIC files to MEDS format following the [MEDS_transforms](https://github.com/mmcdermott/MEDS_transforms/) repository instructions.
 
-### Step 2: Declare the Visit Rules and Prepare MEDS Reader
+### Step 2: Declare the Visit Rules
 
 How the events of a MEDS dataset make visits (which events are a visit, an admission, an ED admission and a discharge)
 depends on how the dataset was made. CEHR-GPT starts with `src/cehrgpt/data/visit_rules/defaults.yaml`, which contains
@@ -162,10 +161,6 @@ the standard visit, admission, ED and discharge patterns for MEDS converted from
 that file is annotated with its corresponding data format. The MEDS dataset carries nothing for this: CEHR-GPT neither
 writes nor reads a rules file in its `metadata` folder. A dataset that codes its visits differently gets a YAML file
 of your own, kept anywhere, and passed when the data is read.
-
-```bash
-meds_reader_convert $MEDS_DIR $MEDS_READER_DIR --num_threads 10
-```
 
 `--meds_visit_rules_file my_rules.yaml` applies the file on top of the defaults. The format is described in
 `src/cehrgpt/data/meds_visit_rules.py`. Without the argument `defaults.yaml` is used directly; the old
@@ -201,7 +196,7 @@ python -u -m cehrgpt.runners.hf_cehrgpt_pretrain_runner \
   --model_name_or_path $CEHR_GPT_MODEL_DIR \
   --tokenizer_name_or_path $CEHR_GPT_MODEL_DIR \
   --output_dir $CEHR_GPT_MODEL_DIR \
-  --data_folder $MEDS_READER_DIR \
+  --data_folder $MEDS_DIR \
   --dataset_prepared_path "$CEHR_GPT_MODEL_DIR/dataset_prepared" \
   --do_train true --seed 42 \
   --dataloader_num_workers 16 --dataloader_prefetch_factor 8 \
@@ -234,7 +229,7 @@ Create patient trajectories with the trained model:
 ```bash
 python -u -m cehrgpt.generation.cehrgpt_conditional_generation \
   --cohort_folder $MEDS_LABEL_COHORT_DIR \
-  --data_folder $MEDS_READER_DIR \
+  --data_folder $MEDS_DIR \
   --dataset_prepared_path "$CEHR_GPT_MODEL_DIR/dataset_prepared" \
   --model_name_or_path $CEHR_GPT_MODEL_DIR \
   --tokenizer_name_or_path $CEHR_GPT_MODEL_DIR \

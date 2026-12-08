@@ -1,6 +1,6 @@
 # Adapted from cehrbert.data_generators.hf_data_generator.meds_utils (MIT License, same copyright holder as cehrgpt).
 """
-Read a MEDS dataset (a meds_reader database) as patients with visits, by the visit rules of the dataset.
+Read a MEDS dataset (its parquet shards) as patients with visits, by the visit rules of the dataset.
 
 CEHR-GPT uses one generic visit builder whose matching rules come from cehrgpt.data.meds_visit_rules: the annotated OMOP
 and MIMIC defaults, and a YAML file of the user for a dataset that codes its visits differently.
@@ -8,14 +8,17 @@ and MIMIC defaults, and a YAML file of the user for a dataset that codes its vis
 
 import collections
 import functools
+import glob
 import os
 import re
 from datetime import datetime, timedelta
-from typing import List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
-import meds_reader
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 from cehrbert.data_generators.hf_data_generator import (
     DEFAULT_ED_TO_INPATIENT_CONCEPT_ID,
     DEFAULT_INPATIENT_CONCEPT_ID,
@@ -24,7 +27,6 @@ from cehrbert.data_generators.hf_data_generator import (
 from cehrbert.data_generators.hf_data_generator.cache_util import CacheFileCollector
 from cehrbert.data_generators.hf_data_generator.hf_dataset import apply_cehrbert_dataset_mapping
 from cehrbert.data_generators.hf_data_generator.hf_dataset_mapping import DatasetMapping
-from cehrbert.data_generators.hf_data_generator.meds_utils import get_subject_split
 from cehrbert.data_generators.hf_data_generator.patient_block import (
     PatientBlock,
     PatientDemographics,
@@ -45,9 +47,56 @@ from cehrgpt.data.meds_visit_rules import (
 
 LOG = logging.get_logger("transformers")
 
+# the properties of an event that the visit builder reads
+EVENT_COLUMNS = ["time", "code", "numeric_value", "text_value", "unit", "visit_id", "table", "end"]
+Subject = collections.namedtuple("Subject", ["subject_id", "events"])
+
+
+def _column_values(column: pa.ChunkedArray) -> list:
+    """A column as python values with None for null; to_pylist is several times slower on a shard."""
+    column = column.combine_chunks()
+    if pa.types.is_timestamp(column.type):
+        return column.to_numpy(zero_copy_only=False).astype("datetime64[us]").tolist()
+    if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
+        # the few distinct strings of a shard are made once and indexed
+        encoded = pc.dictionary_encode(column)
+        values = np.array(encoded.dictionary.to_pylist() + [None], dtype=object)
+        return values[pc.fill_null(encoded.indices, len(values) - 1).to_numpy()].tolist()
+    if not (pa.types.is_integer(column.type) or pa.types.is_floating(column.type)):
+        return column.to_pylist()
+    # numpy would turn an integer column with nulls into floats: fill it, then put None back
+    values = pc.fill_null(column, 0).to_numpy(zero_copy_only=False).astype(object)
+    values[pc.is_null(column).to_numpy(zero_copy_only=False)] = None
+    return values.tolist()
+
+
+def read_subjects(path: str, subject_ids=None) -> Iterator[Subject]:
+    """The subjects of a MEDS shard (sorted by subject and time) with their events; only subject_ids if given."""
+    file = pq.ParquetFile(path)
+    columns = [column for column in EVENT_COLUMNS if column in file.schema_arrow.names]
+    table = file.read(columns=["subject_id"] + columns)
+    if subject_ids is not None:
+        value_set = pa.array(subject_ids, table.schema.field("subject_id").type)
+        table = table.filter(pc.is_in(table.column("subject_id"), value_set=value_set))
+    if len(table) == 0:
+        return
+    # a property that the dataset does not have raises AttributeError, as the visit builder expects
+    event_type = collections.namedtuple("Event", columns)
+    events = list(map(event_type._make, zip(*[_column_values(table.column(column)) for column in columns])))
+    ids = table.column("subject_id").to_numpy()
+    starts = [0, *(np.flatnonzero(ids[1:] != ids[:-1]) + 1), len(ids)]
+    for start, end in zip(starts, starts[1:]):
+        yield Subject(int(ids[start]), events[start:end])
+
+
+def get_subject_split(data_folder: str) -> Dict[str, List[int]]:
+    """The subject ids of each split of the MEDS dataset."""
+    subject_split = pd.read_parquet(os.path.join(data_folder, "metadata/subject_splits.parquet"))
+    return {str(split): rows["subject_id"].tolist() for split, rows in subject_split.groupby("split")}
+
 
 def generate_demographics_and_patient_blocks(
-    patient: meds_reader.Subject,
+    patient: Subject,
     conversion: YamlDrivenConversion,
     prediction_time: datetime = None,
     observation_window: int = None,
@@ -361,7 +410,7 @@ def _build_patient_blocks(patient, events, conversion, prediction_time):
 
 
 def convert_one_patient(
-    patient: meds_reader.Subject,
+    patient: Subject,
     conversion: YamlDrivenConversion,
     prediction_time: datetime = None,
     observation_window: int = None,
@@ -429,8 +478,9 @@ def convert_one_patient(
 
 
 def _meds_to_cehrgpt_generator(
-    shards: List[Tuple[np.ndarray, np.ndarray, np.ndarray]],
-    path_to_db: str,
+    shards: List[str],
+    subject_ids: np.ndarray,
+    cohort: Dict[int, List[Tuple]],
     default_visit_id: int,
     rules: VisitRules,
     meds_exclude_tables: Optional[List[str]] = None,
@@ -440,10 +490,11 @@ def _meds_to_cehrgpt_generator(
         default_visit_id=default_visit_id,
         meds_exclude_tables=meds_exclude_tables,
     )
-    with meds_reader.SubjectDatabase(path_to_db) as patient_database:
-        for shard in shards:
-            for patient_id, prediction_time, observation_window, label in shard:
-                patient = patient_database[patient_id]
+    for path in shards:
+        for patient in read_subjects(path, subject_ids):
+            patient_id = patient.subject_id
+            # without a cohort a subject has one row, for its whole record
+            for prediction_time, observation_window, label in cohort.get(patient_id, [(None, None, None)]):
                 converted_patient = convert_one_patient(
                     patient, conversion, prediction_time, observation_window, label
                 )
@@ -518,10 +569,24 @@ def _create_cehrgpt_data_from_meds(
         }
     )
 
-    split_batches = np.array_split(np.asarray(batches), data_args.preprocessing_num_workers)
+    # an array of the ids is sent to the workers, and the rows of a subject only for a cohort: a row per subject of
+    # a large dataset is slow to pickle for every worker
+    subject_ids = np.unique([batch[0] for batch in batches]).astype(np.int64)
+    cohort = collections.defaultdict(list)
+    if data_args.cohort_folder:
+        for subject_id, *row in batches:
+            cohort[subject_id].append(row)
+    # only the shards that hold one of the subjects go to the workers
+    value_set = pa.array(subject_ids)
+    shards = [
+        path
+        for path in sorted(glob.glob(os.path.expanduser(data_args.data_folder) + "/data/**/*.parquet", recursive=True))
+        if pc.any(pc.is_in(pq.read_table(path, columns=["subject_id"]).column(0), value_set=value_set)).as_py()
+    ]
     batch_func = functools.partial(
         _meds_to_cehrgpt_generator,
-        path_to_db=os.path.expanduser(data_args.data_folder),
+        subject_ids=subject_ids,
+        cohort=dict(cohort),
         default_visit_id=default_visit_id,
         rules=rules,
         meds_exclude_tables=data_args.meds_exclude_tables,
@@ -529,7 +594,7 @@ def _create_cehrgpt_data_from_meds(
     dataset = Dataset.from_generator(
         batch_func,
         gen_kwargs={
-            "shards": split_batches,
+            "shards": shards,
         },
         num_proc=(data_args.preprocessing_num_workers if not data_args.streaming else None),
         writer_batch_size=data_args.preprocessing_batch_size,

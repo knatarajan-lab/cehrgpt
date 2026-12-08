@@ -1,33 +1,18 @@
 import datetime as dt
-import json
 import os
 import shutil
-import subprocess
-import sys
 import tempfile
 import types
 import unittest
 
-import meds_reader
 import polars as pl
 import yaml
 from cehrbert.runners.hf_runner_argument_dataclass import DataTrainingArguments
 from dateutil.relativedelta import relativedelta
 
 from cehrgpt.data.hf_cehrgpt_dataset_mapping import MedToCehrGPTDatasetMapping, _age_in_years
-from cehrgpt.data.meds_dataset import convert_one_patient
+from cehrgpt.data.meds_dataset import convert_one_patient, read_subjects
 from cehrgpt.data.meds_visit_rules import VisitRules, YamlDrivenConversion, resolve_visit_rules
-
-
-def converter():
-    """The meds_reader_convert script of the environment, None if it is not installed."""
-    for candidate in (
-        os.path.join(os.path.dirname(sys.executable), "meds_reader_convert"),
-        shutil.which("meds_reader_convert"),
-    ):
-        if candidate and os.path.exists(candidate):
-            return candidate
-    return None
 
 
 def event(code, day, table=None, visit_id=None, end_day=None):
@@ -35,10 +20,9 @@ def event(code, day, table=None, visit_id=None, end_day=None):
 
 
 def build_database(root, name, events):
-    """One subject with the events, as a meds_reader database."""
+    """One subject with the events, as a MEDS shard."""
     source = os.path.join(root, name)
     os.makedirs(os.path.join(source, "data"))
-    os.makedirs(os.path.join(source, "metadata"))
     start = dt.datetime(2020, 1, 1)
     rows = [
         dict(
@@ -63,21 +47,9 @@ def build_database(root, name, events):
         "visit_id": pl.Int32,
         "text_value": pl.String,
     }
-    pl.DataFrame(rows, schema=schema).write_parquet(os.path.join(source, "data", "0.parquet"))
-    pl.DataFrame({"subject_id": [1], "split": ["train"]}).write_parquet(
-        os.path.join(source, "metadata", "subject_splits.parquet")
-    )
-    with open(os.path.join(source, "metadata", "dataset.json"), "w") as f:
-        json.dump(
-            {"dataset_name": name, "dataset_version": "1", "etl_name": "t", "etl_version": "1", "meds_version": "0.3.3"}, f
-        )
-    pl.DataFrame(
-        {"code": sorted({e["code"] for e in events}), "description": None, "parent_codes": None},
-        schema={"code": pl.String, "description": pl.String, "parent_codes": pl.List(pl.String)},
-    ).write_parquet(os.path.join(source, "metadata", "codes.parquet"))
-    database = os.path.join(root, name + "_db")
-    subprocess.run([converter(), source, database, "--num_threads", "1"], check=True, capture_output=True)
-    return database
+    shard = os.path.join(source, "data", "0.parquet")
+    pl.DataFrame(rows, schema=schema).write_parquet(shard)
+    return shard
 
 
 DEMOGRAPHICS = [event("MEDS_BIRTH", 0), event("Gender/F", 0), event("Race/White", 0)]
@@ -151,7 +123,6 @@ class OpenVisitTokensTest(unittest.TestCase):
         self.assertEqual(concepts[-1], "LAB//OBSERVED")
 
 
-@unittest.skipIf(converter() is None, "meds_reader_convert is not installed")
 class StayBoundariesTest(unittest.TestCase):
     START = dt.datetime(2020, 1, 1)
 
@@ -176,8 +147,7 @@ class StayBoundariesTest(unittest.TestCase):
                 yaml.safe_dump(rules, f)
         conversion = YamlDrivenConversion(resolve_visit_rules(path), default_visit_id=1)
         cutoff = None if cutoff_day is None else self.START + dt.timedelta(days=cutoff_day)
-        with meds_reader.SubjectDatabase(database) as db:
-            visits = convert_one_patient(db[1], conversion, prediction_time=cutoff)["visits"]
+        visits = convert_one_patient(next(read_subjects(database)), conversion, prediction_time=cutoff)["visits"]
 
         def day(value):
             return None if value is None else (value - self.START).days
@@ -207,6 +177,32 @@ class StayBoundariesTest(unittest.TestCase):
         self.assertEqual(self.visits(self.no_discharge, cutoff_day=16), [("Visit/IP", 10, 12)])
         # with a longer gap the stay reaches the event of day 100
         self.assertEqual(self.visits(self.no_discharge, max_stay_gap_days=100), [("Visit/IP", 10, 100)])
+
+
+class ReadSubjectsTest(unittest.TestCase):
+    def test_a_shard_is_read_as_its_subjects_with_none_for_null(self):
+        day = dt.datetime(2020, 1, 1)
+        rows = [
+            dict(subject_id=1, time=None, code="Gender/F", numeric_value=None, visit_id=None),
+            dict(subject_id=1, time=day, code="LAB//1", numeric_value=1.5, visit_id=7),
+            dict(subject_id=2, time=day, code="LAB//2", numeric_value=None, visit_id=None),
+        ]
+        schema = {"subject_id": pl.Int64, "time": pl.Datetime("us"), "code": pl.String}
+        schema.update(numeric_value=pl.Float32, visit_id=pl.Int64)
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "0.parquet")
+            pl.DataFrame(rows, schema=schema).write_parquet(path)
+            subjects = list(read_subjects(path))
+            second = list(read_subjects(path, [2]))
+        self.assertEqual([subject.subject_id for subject in subjects], [1, 2])
+        self.assertEqual(
+            [tuple(e) for e in subjects[0].events], [(None, "Gender/F", None, None), (day, "LAB//1", 1.5, 7)]
+        )
+        # numpy makes floats of an integer column with nulls; the visit id stays an int
+        self.assertIsInstance(subjects[0].events[1].visit_id, int)
+        self.assertEqual(second, subjects[1:])
+        # a column that the shard does not have is not a property of its events
+        self.assertFalse(hasattr(subjects[0].events[0], "table"))
 
 
 class AgeInYearsTest(unittest.TestCase):
