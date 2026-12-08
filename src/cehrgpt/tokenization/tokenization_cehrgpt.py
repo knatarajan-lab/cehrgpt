@@ -1429,9 +1429,12 @@ class CehrGptTokenizer(PreTrainedTokenizer):
                     for c in allowed_motor_codes
                     if c in kept and c not in demographic_tokens
                 ]
+            motor_tte_statistics = compute_motor_tte_statistics(
+                dataset, data_args, allowed_motor_codes, ontology
+            )
             motor_task_codes = set(allowed_motor_codes)
             if motor_ancestor_tasks and ontology:
-                # The statistics below and the training labels already count an event of a code
+                # The statistics above and the training labels already count an event of a code
                 # for all its ancestors, so an ancestor does not have to be a token to be a task
                 ancestors = set().union(
                     *(ontology.get_all_parents(c) for c in allowed_motor_codes)
@@ -1441,20 +1444,6 @@ class CehrGptTokenizer(PreTrainedTokenizer):
                         list(ancestors), data_args, ontology, measurement_concept_ids
                     )
                 )
-            event_codes = None
-            if ontology:
-                # As in the training labels (get_motor_parents), a clinical token of the vocabulary
-                # counts for the tasks above it whatever its own domain
-                event_codes = allowed_motor_codes + [
-                    t
-                    for t in vocab
-                    if is_clinical_event(t, data_args.is_data_in_meds)
-                    and t not in motor_task_codes
-                    and motor_task_codes & ontology.get_all_parents(t)
-                ]
-            motor_tte_statistics = compute_motor_tte_statistics(
-                dataset, data_args, allowed_motor_codes, ontology, event_codes
-            )
             motor_time_to_event_codes = []
             for concept_id, _ in sorted(
                     all_concept_code_entropies.items(), key=lambda t: t[1]

@@ -121,28 +121,24 @@ def map_motor_tte_statistics(
 
     Args:
         batch: sequences with concept_ids and epoch_times
-        allowed_motor_codes: the codes that can be tasks; the time bins are sampled from them
+        allowed_motor_codes: the codes that can be tasks
         ancestors_by_code: code -> the code and its ancestors (see get_motor_code_ancestors);
-            None means every code only covers itself. Its codes are the ones whose events count
+            None means every code only covers itself
     """
     if isinstance(ancestors_by_code, _AncestorIndex):
-        event_codes = ancestors_by_code.codes
+        allowed_motor_codes_set = ancestors_by_code.codes
         all_codes = ancestors_by_code.all_codes
-        allowed_motor_codes_set = (
-            event_codes if allowed_motor_codes is None else allowed_motor_codes
-        )
     else:
         allowed_motor_codes_set = set(allowed_motor_codes or ())
         if ancestors_by_code is None:
             ancestors_by_code = {
                 code: (code,) for code in allowed_motor_codes_set
             }
-        event_codes = set(ancestors_by_code)
         all_codes = tuple(
             sorted(
                 {
                     ancestor
-                    for code in event_codes
+                    for code in allowed_motor_codes_set
                     for ancestor in ancestors_by_code[code]
                 }
             )
@@ -177,7 +173,7 @@ def map_motor_tte_statistics(
             if is_prediction_token(concept_id):
                 prediction_positions.append(position)
                 prediction_times.append(current_time)
-            elif concept_id in event_codes:
+            elif concept_id in allowed_motor_codes_set:
                 for code in ancestors_by_code[concept_id]:
                     event_positions_by_code[code].append(position)
                     event_times_by_code[code].append(current_time)
@@ -240,13 +236,11 @@ def compute_motor_tte_statistics(
         data_args: DataTrainingArguments,
         allowed_motor_codes: List[str],
         ontology: Optional[Ontology] = None,
-        event_codes: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     # The statistics of an ancestor are counted directly (see map_motor_tte_statistics), so
-    # there is nothing to add up afterwards. event_codes are the tokens whose events count for
-    # the codes above them, when they are more than the allowed codes
+    # there is nothing to add up afterwards
     ancestor_index = _AncestorIndex(
-        get_motor_code_ancestors(event_codes or allowed_motor_codes, ontology)
+        get_motor_code_ancestors(allowed_motor_codes, ontology)
     )
     LOG.info(
         "Prepared compact MOTOR ancestor lookup for %s codes (%s serialized bytes)",
@@ -255,7 +249,7 @@ def compute_motor_tte_statistics(
     )
     map_motor_tte_statistics_partial = partial(
         map_motor_tte_statistics,
-        allowed_motor_codes=frozenset(allowed_motor_codes) if event_codes else None,
+        allowed_motor_codes=None,
         ancestors_by_code=ancestor_index,
     )
     if data_args.streaming:
