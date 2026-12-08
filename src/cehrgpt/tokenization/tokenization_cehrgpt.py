@@ -657,6 +657,20 @@ class CehrGptTokenizer(PreTrainedTokenizer):
             return True
         return False
 
+    def set_motor_ancestor_tasks(self, motor_ancestor_tasks: bool) -> None:
+        """Make the MOTOR task list with or without the ancestor tasks the one in use."""
+        codes_by_ancestor_tasks = self._motor_task_info.get("motor_codes_by_ancestor_tasks")
+        if codes_by_ancestor_tasks is None:
+            if self._ontology is not None:
+                LOG.warning(
+                    "The tokenizer was trained with one MOTOR task list, so motor_ancestor_tasks is ignored."
+                )
+            return
+        self._motor_time_to_event_codes = codes_by_ancestor_tasks[bool(motor_ancestor_tasks)]
+        self._motor_code_to_id_mapping = {
+            code: i for i, code in enumerate(sorted(self._motor_time_to_event_codes))
+        }
+
     def get_motor_parents(self, concept_id: str) -> List[str]:
         motor_codes = []
         if self._ontology is None:
@@ -1435,44 +1449,57 @@ class CehrGptTokenizer(PreTrainedTokenizer):
             motor_tte_statistics = compute_motor_tte_statistics(
                 dataset, data_args, allowed_motor_codes, ontology
             )
-            motor_task_codes = set(allowed_motor_codes)
-            if motor_ancestor_tasks and ontology:
+            def select_motor_tasks(motor_task_codes: Set[str]) -> List[str]:
+                motor_time_to_event_codes = []
+                for concept_id, _ in sorted(
+                        all_concept_code_entropies.items(), key=lambda t: t[1]
+                ):
+                    if concept_id not in motor_task_codes:
+                        continue
+                    tte_stats = motor_tte_statistics["task_tte_stats"][concept_id]
+                    censor_stats = motor_tte_statistics["task_censor_stats"][concept_id]
+                    frac_events = tte_stats / (tte_stats + censor_stats)
+
+                    if frac_events < 1 / 1000:
+                        LOG.info(
+                            "Ran into very rare task %s with %s", concept_id, frac_events
+                        )
+                        continue
+
+                    if len(motor_time_to_event_codes) < num_motor_tasks:
+                        motor_time_to_event_codes.append(concept_id)
+                    else:
+                        break
+                return motor_time_to_event_codes
+
+            # Both task lists are kept, so that a run can switch motor_ancestor_tasks with this tokenizer
+            motor_codes_by_ancestor_tasks = {
+                False: select_motor_tasks(set(allowed_motor_codes))
+            }
+            if ontology:
                 # The statistics above and the training labels already count an event of a code
                 # for all its ancestors, so an ancestor does not have to be a token to be a task
                 ancestors = set().union(
                     *(ontology.get_all_parents(c) for c in allowed_motor_codes)
                 )
-                motor_task_codes.update(
-                    get_allowed_motor_codes(
-                        list(ancestors), data_args, ontology, measurement_concept_ids
+                motor_codes_by_ancestor_tasks[True] = select_motor_tasks(
+                    set(allowed_motor_codes)
+                    | set(
+                        get_allowed_motor_codes(
+                            list(ancestors), data_args, ontology, measurement_concept_ids
+                        )
                     )
                 )
-            motor_time_to_event_codes = []
-            for concept_id, _ in sorted(
-                    all_concept_code_entropies.items(), key=lambda t: t[1]
-            ):
-                if concept_id not in motor_task_codes:
-                    continue
-                tte_stats = motor_tte_statistics["task_tte_stats"][concept_id]
-                censor_stats = motor_tte_statistics["task_censor_stats"][concept_id]
-                frac_events = tte_stats / (tte_stats + censor_stats)
-
-                if frac_events < 1 / 1000:
-                    LOG.info(
-                        "Ran into very rare task %s with %s", concept_id, frac_events
-                    )
-                    continue
-
-                if len(motor_time_to_event_codes) < num_motor_tasks:
-                    motor_time_to_event_codes.append(concept_id)
-                else:
-                    break
+            motor_time_to_event_codes = motor_codes_by_ancestor_tasks[
+                bool(motor_ancestor_tasks and ontology)
+            ]
+            all_motor_codes = set().union(*motor_codes_by_ancestor_tasks.values())
 
             LOG.info(
                 f"{len(motor_time_to_event_codes)} number of tasks have been added as MOTOR tasks"
             )
             # A task that is not a token lost its name in the pruning above
-            for code in motor_time_to_event_codes:
+            for code in all_motor_codes:
                 if code in all_concept_names:
                     concept_name_mapping[code] = all_concept_names[code]
             motor_task_info = {
@@ -1482,11 +1509,13 @@ class CehrGptTokenizer(PreTrainedTokenizer):
                 # the mean time to event of each task, for the hazard rate that starts the bias of the task head
                 "task_tte_time_stats": {
                     code: motor_tte_statistics["task_tte_time_stats"][code]
-                    for code in motor_time_to_event_codes
+                    for code in all_motor_codes
                     if code in motor_tte_statistics["task_tte_time_stats"]
                 },
                 "motor_time_to_event_codes": motor_time_to_event_codes,
             }
+            if ontology:
+                motor_task_info["motor_codes_by_ancestor_tasks"] = motor_codes_by_ancestor_tasks
 
         gender_map = {
             gender: i + 1

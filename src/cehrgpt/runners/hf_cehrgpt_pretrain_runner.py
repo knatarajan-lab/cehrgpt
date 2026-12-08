@@ -288,6 +288,7 @@ def load_and_create_model(
             motor_max_log2_cumulative_hazard=cehrgpt_args.motor_max_log2_cumulative_hazard,
             linear_prob_n_layer=cehrgpt_args.linear_prob_n_layer,
             motor_head_on_decoder=cehrgpt_args.motor_head_on_decoder,
+            motor_ancestor_tasks=cehrgpt_args.motor_ancestor_tasks,
             ve_token_id=tokenizer.ve_token_id,
             vs_token_id=tokenizer.vs_token_id,
             att_token_ids=tokenizer.att_token_ids,
@@ -678,6 +679,9 @@ def main():
             tokenizer_save_path,
         )
         cehrgpt_tokenizer.save_pretrained(tokenizer_save_path)
+
+    if cehrgpt_args.include_motor_time_to_event:
+        cehrgpt_tokenizer.set_motor_ancestor_tasks(cehrgpt_args.motor_ancestor_tasks)
 
     model = load_and_create_model(model_args, cehrgpt_args, cehrgpt_tokenizer)
 
