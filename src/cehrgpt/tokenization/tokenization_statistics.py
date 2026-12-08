@@ -650,13 +650,21 @@ def compute_statistics(
         else:
             all_concept_code_stats[concept_id] += count
 
+    # As in femr, the entropy takes the share of patients who have a code or a descendant of it.
+    # The sum above counts a patient once for every descendant they have
+    prevalence = all_concept_code_stats
+    if ontology is not None:
+        prevalence = {
+            concept_id: count / total
+            for concept_id, count in current["concept_patient_counts"].items()
+        }
     all_concept_code_entropies = collections.defaultdict(float)
-    for concept_id, weight in all_concept_code_stats.items():
+    for concept_id, weight in prevalence.items():
         baseline = (
             min(
                 [1]
                 + [
-                    all_concept_code_stats[parent]
+                    prevalence[parent]
                     for parent in ontology.get_parents(concept_id)
                 ]
             )

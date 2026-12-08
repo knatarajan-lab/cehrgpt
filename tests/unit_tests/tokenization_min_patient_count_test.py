@@ -93,6 +93,12 @@ class PatientCountsTest(unittest.TestCase):
         # the prevalence that is summed up the ontology would have said 4 / 4 patients
         statistics = compute_statistics(self.dataset, data_args(100), self.ontology({"100": {"900"}, "200": {"900"}}))
         self.assertAlmostEqual(statistics["all_concept_code_stats"]["900"], 4 / 4)
+        # the entropy uses the 3 / 4 of the patients: 0.75 ln 0.75 + 0.25 ln 0.25
+        entropies = statistics["all_concept_code_entropies"]
+        self.assertAlmostEqual(entropies["900"], -0.562335, places=6)
+        # 200 is a third of its parent, 0.75 * (1/3 ln 1/3 + 2/3 ln 2/3); 100 is all of it
+        self.assertAlmostEqual(entropies["200"], -0.477386, places=6)
+        self.assertNotIn("100", entropies)
 
     def test_chains_and_diamonds(self):
         # 100 < 900 < 950, and 300 sits below both 900 and 500
