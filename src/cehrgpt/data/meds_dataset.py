@@ -71,23 +71,42 @@ def _column_values(column: pa.ChunkedArray) -> list:
     return values.tolist()
 
 
-def read_subjects(path: str, subject_ids=None) -> Iterator[Subject]:
-    """The subjects of a MEDS shard (sorted by subject and time) with their events; only subject_ids if given."""
+def _sorted_subject(path: str, subject_id: int, events: list, seen: set) -> Subject:
+    """The subject, if its rows are in one place of the shard and in the order of time, as MEDS requires."""
+    times = [event.time for event in events if event.time is not None]
+    if subject_id in seen or times != sorted(times):
+        raise ValueError(f"{path} is not sorted by subject and time at subject {subject_id}")
+    seen.add(subject_id)
+    return Subject(subject_id, events)
+
+
+def read_subjects(path: str, subject_ids=None, batch_size: int = 100_000) -> Iterator[Subject]:
+    """The subjects of a MEDS shard with their events, a batch of rows at a time; only subject_ids if given."""
     file = pq.ParquetFile(path)
     columns = [column for column in EVENT_COLUMNS if column in file.schema_arrow.names]
-    table = file.read(columns=[subject_id_field] + columns)
-    if subject_ids is not None:
-        value_set = pa.array(subject_ids, table.schema.field(subject_id_field).type)
-        table = table.filter(pc.is_in(table.column(subject_id_field), value_set=value_set))
-    if len(table) == 0:
-        return
     # a property that the dataset does not have raises AttributeError, as the visit builder expects
     event_type = collections.namedtuple("Event", columns)
-    events = list(map(event_type._make, zip(*[_column_values(table.column(column)) for column in columns])))
-    ids = table.column(subject_id_field).to_numpy()
-    starts = [0, *(np.flatnonzero(ids[1:] != ids[:-1]) + 1), len(ids)]
-    for start, end in zip(starts, starts[1:]):
-        yield Subject(int(ids[start]), events[start:end])
+    if subject_ids is not None:
+        value_set = pa.array(subject_ids, file.schema_arrow.field(subject_id_field).type)
+    subject_id, events, seen = None, [], set()
+    for batch in file.iter_batches(batch_size, columns=[subject_id_field] + columns):
+        table = pa.Table.from_batches([batch])
+        if subject_ids is not None:
+            table = table.filter(pc.is_in(table.column(subject_id_field), value_set=value_set))
+        if len(table) == 0:
+            continue
+        rows = list(map(event_type._make, zip(*[_column_values(table.column(column)) for column in columns])))
+        ids = table.column(subject_id_field).to_numpy()
+        starts = [0, *(np.flatnonzero(ids[1:] != ids[:-1]) + 1), len(ids)]
+        for start, end in zip(starts, starts[1:]):
+            # the first subject of a batch can be the last one of the batch before
+            if ids[start] != subject_id:
+                if events:
+                    yield _sorted_subject(path, subject_id, events, seen)
+                subject_id, events = int(ids[start]), []
+            events.extend(rows[start:end])
+    if events:
+        yield _sorted_subject(path, subject_id, events, seen)
 
 
 def get_subject_split(data_folder: str) -> Dict[str, List[int]]:
@@ -580,11 +599,17 @@ def _create_cehrgpt_data_from_meds(
     # only the shards that hold one of the subjects go to the workers
     value_set = pa.array(subject_ids)
     pattern = os.path.join(os.path.expanduser(data_args.data_folder), data_subdirectory, "**/*.parquet")
-    shards = [
-        path
-        for path in sorted(glob.glob(pattern, recursive=True))
-        if pc.any(pc.is_in(pq.read_table(path, columns=[subject_id_field]).column(0), value_set=value_set)).as_py()
-    ]
+    shards, subjects_of_shards = [], []
+    # a folder can be named *.parquet as well; its files match the pattern themselves
+    for path in filter(os.path.isfile, sorted(glob.glob(pattern, recursive=True))):
+        ids = pc.unique(pq.read_table(path, columns=[subject_id_field]).column(0))
+        ids = ids.filter(pc.is_in(ids, value_set=value_set))
+        if len(ids):
+            shards.append(path)
+            subjects_of_shards.append(ids.to_numpy())
+    # a worker reads one shard at a time, so it would make two patients of a subject that is in two shards
+    if len(np.unique(np.concatenate(subjects_of_shards or [[]]))) != sum(map(len, subjects_of_shards)):
+        raise ValueError(f"{pattern}: a subject is in more than one shard, which MEDS does not allow")
     batch_func = functools.partial(
         _meds_to_cehrgpt_generator,
         subject_ids=subject_ids,
