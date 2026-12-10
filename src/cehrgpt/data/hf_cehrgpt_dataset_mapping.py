@@ -324,9 +324,7 @@ class MedToCehrGPTDatasetMapping(DatasetMappingDecorator):
                 # because the patient can stay in the hospital for a period of time.
                 if is_er_or_inpatient:
                     # Calculate the time diff in days w.r.t the previous measurement
-                    # the cursor stops at the end of the visit, so an event after it adds no time
-                    gap_time = min(event_time, visit_end_datetime) if visit_end_datetime else event_time
-                    time_diff_days = (gap_time - datetime_cursor).days
+                    time_diff_days = (event_time - datetime_cursor).days
                     # Update the datetime_cursor if the time diff between two neighboring measurements is greater than and
                     # equal to 1 day
                     if self._inpatient_time_token_function and time_diff_days > 0:
@@ -342,10 +340,10 @@ class MedToCehrGPTDatasetMapping(DatasetMappingDecorator):
                         # if the time difference in days is greater than 0, we calculate the hour interval
                         # with respect to the midnight of the day
                         time_diff_hours = (
-                            gap_time.hour
+                            event_time.hour
                             if time_diff_days > 0
                             else int(
-                                (gap_time - datetime_cursor).total_seconds() // 3600
+                                (event_time - datetime_cursor).total_seconds() // 3600
                             )
                         )
 
@@ -378,10 +376,8 @@ class MedToCehrGPTDatasetMapping(DatasetMappingDecorator):
                 # we only want to update the time stamp when data_cursor is less than the event time
                 if datetime_cursor < event_time or datetime_cursor is None:
                     datetime_cursor = event_time
-                    # We need to bound the datetime_cursor if the current visit is an admission type of visit
-                    # as the associated events could be generated after the visits are complete
-                    if is_er_or_inpatient and visit_end_datetime is not None:
-                        datetime_cursor = min(datetime_cursor, visit_end_datetime)
+                    # The cursor follows an event after the end of the visit too: pulled back to the end, it gave
+                    # every such event a time token of its own
 
             # A visit that is still active at the prediction cutoff remains open: no discharge and no [VE]
             visit_is_closed = visit_end_datetime is not None or record.get("index_date", None) is None
