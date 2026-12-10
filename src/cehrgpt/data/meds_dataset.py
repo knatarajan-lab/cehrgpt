@@ -141,12 +141,18 @@ class VisitBlock(PatientBlock):
 
     def _infer_visit_type(self):
         is_other_visit = _matcher(*self.conversion.get_other_visit_matching_rules())
-        for event in self.events:
-            if is_other_visit(event.code):
-                return event.code, event.time
-            if is_visit_table(getattr(event, "table", None)):
-                return event.code, event.time
-        return UNKNOWN_VISIT_CONCEPT_ID, self._infer_block_start_time()
+        is_discharge = _matcher(*self.conversion.get_discharge_matching_rules())
+        candidates = [
+            event
+            for event in self.events
+            if is_other_visit(event.code) or is_visit_table(getattr(event, "table", None))
+        ]
+        if not candidates:
+            return UNKNOWN_VISIT_CONCEPT_ID, self._infer_block_start_time()
+        # The visit table also has the discharge of a visit, at the same time when the visit has no length, and the
+        # events are in the order of their codes then: a visit event comes first, a discharge last
+        visit = min(candidates, key=lambda event: (not is_other_visit(event.code), is_discharge(event.code)))
+        return visit.code, visit.time
 
     def _convert_event(self, event):
         """Read the numbers of a text event with their decimals; PatientBlock keeps only whole numbers (isnumeric)."""
@@ -220,6 +226,10 @@ def _visit_id_blocks(events, conversion):
     blocks_by_visit = {}
     for visit_id, visit_events in events_by_visit.items():
         block = VisitBlock(visit_events, visit_id, conversion)
+        # Only a stay lasts for days. Another visit ends a day after its start, however far the end of its row is,
+        # so its later events go where their own time is and are not merged into an ED visit or stay that it contains
+        if not block.has_ed_or_hospital_admission and block.block_end_time:
+            block.block_end_time = min(block.block_end_time, block.block_start_time + timedelta(days=1))
         events_inside_boundary = []
         for event in block.events:
             before_start = (block.block_start_time - event.time).days > 1
