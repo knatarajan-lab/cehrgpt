@@ -150,6 +150,22 @@ class OpenVisitTokensTest(unittest.TestCase):
         # the stay goes on at the prediction time: it is neither ended nor discharged
         self.assertEqual(concepts[-1], "LAB//OBSERVED")
 
+    def test_the_type_of_a_visit_is_its_visit_event_and_not_its_discharge(self):
+        conversion = YamlDrivenConversion(resolve_visit_rules(None))
+
+        def raw_event(code, time, table=None, visit_id=None):
+            return types.SimpleNamespace(
+                code=code, time=time, end=None, table=table, visit_id=visit_id, text_value=None, numeric_value=None, unit=None
+            )
+
+        birth, first, second = dt.datetime(1950, 1, 1), dt.datetime(2019, 3, 1), dt.datetime(2019, 4, 1)
+        events = [raw_event(code, birth) for code in ("MEDS_BIRTH", "Gender/F", "Race/White")]
+        # the discharge of a visit without a length is at the time of the visit, and its code comes before
+        events += [raw_event("PCORNet/Generic-NI", first, "visit", 1), raw_event("Visit/OP", first, "visit", 1)]
+        events += [raw_event("CMS Place of Service/12", second, "visit", 2), raw_event("NUCC/282E00000X", second, "visit", 2)]
+        converted = convert_one_patient(types.SimpleNamespace(subject_id=1, events=events), conversion)
+        self.assertEqual([visit["visit_type"] for visit in converted["visits"]], ["Visit/OP", "NUCC/282E00000X"])
+
     def test_an_ed_visit_inside_a_visit_of_years_does_not_take_its_events(self):
         conversion = YamlDrivenConversion(resolve_visit_rules(None))
 
