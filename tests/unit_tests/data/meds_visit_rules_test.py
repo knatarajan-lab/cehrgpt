@@ -150,6 +150,51 @@ class OpenVisitTokensTest(unittest.TestCase):
         # the stay goes on at the prediction time: it is neither ended nor discharged
         self.assertEqual(concepts[-1], "LAB//OBSERVED")
 
+    def test_an_ed_visit_inside_a_visit_of_years_does_not_take_its_events(self):
+        conversion = YamlDrivenConversion(resolve_visit_rules(None))
+
+        def raw_event(code, day, hour, table, visit_id, end_day=None):
+            start = dt.datetime(2019, 1, 1)
+            return types.SimpleNamespace(
+                code=code,
+                time=start + dt.timedelta(days=day, hours=hour),
+                end=None if end_day is None else start + dt.timedelta(days=end_day),
+                table=table,
+                visit_id=visit_id,
+                text_value=None,
+                numeric_value=None,
+                unit=None,
+            )
+
+        birth = dt.datetime(1950, 1, 1)
+        demographics = [
+            types.SimpleNamespace(
+                code=code, time=birth, end=None, table=None, visit_id=None, text_value=None, numeric_value=None, unit=None
+            )
+            for code in ("MEDS_BIRTH", "Gender/F", "Race/White")
+        ]
+        # a long-term care visit of three years with a vital every 50 days, and an ED visit of a day on day 120
+        events = [raw_event("Visit/LTCP", 0, 0, "visit", 1, end_day=1095)]
+        events += [raw_event("VITAL", day, 8, "measurement", 1) for day in range(0, 1095, 50)]
+        events += [raw_event("Visit/ER", 120, 1, "visit", 2, end_day=121), raw_event("LAB", 120, 2, "measurement", 2)]
+        patient = types.SimpleNamespace(subject_id=1, events=demographics + sorted(events, key=lambda e: e.time))
+        converted = convert_one_patient(patient, conversion)
+
+        (ed_visit,) = [visit for visit in converted["visits"] if visit["visit_type"] == "Visit/ER"]
+        self.assertEqual([event["code"] for event in ed_visit["events"] if event["code"] != "Visit/ER"], ["LAB"])
+        # the vitals keep their own days: one visit each, with the days between them
+        self.assertEqual(len(converted["visits"]), 23)
+        args = DataTrainingArguments(
+            data_folder="unused",
+            dataset_prepared_path="unused",
+            att_function_type="day",
+            inpatient_att_function_type="day",
+            include_auxiliary_token=True,
+        )
+        concepts = MedToCehrGPTDatasetMapping(args).transform(converted)["concept_ids"]
+        self.assertFalse([concept for concept in concepts if concept.startswith("i-D")])
+        self.assertEqual(concepts.count("D50"), 20)
+
 
 @unittest.skipIf(converter() is None, "meds_reader_convert is not installed")
 class StayBoundariesTest(unittest.TestCase):

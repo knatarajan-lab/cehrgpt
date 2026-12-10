@@ -220,6 +220,10 @@ def _visit_id_blocks(events, conversion):
     blocks_by_visit = {}
     for visit_id, visit_events in events_by_visit.items():
         block = VisitBlock(visit_events, visit_id, conversion)
+        # Only a stay lasts for days. Another visit ends a day after its start, however far the end of its row is,
+        # so its later events go where their own time is and are not merged into an ED visit or stay that it contains
+        if not block.has_ed_or_hospital_admission and block.block_end_time:
+            block.block_end_time = min(block.block_end_time, block.block_start_time + timedelta(days=1))
         events_inside_boundary = []
         for event in block.events:
             before_start = (block.block_start_time - event.time).days > 1

@@ -324,7 +324,9 @@ class MedToCehrGPTDatasetMapping(DatasetMappingDecorator):
                 # because the patient can stay in the hospital for a period of time.
                 if is_er_or_inpatient:
                     # Calculate the time diff in days w.r.t the previous measurement
-                    time_diff_days = (event_time - datetime_cursor).days
+                    # the cursor stops at the end of the visit, so an event after it adds no time
+                    gap_time = min(event_time, visit_end_datetime) if visit_end_datetime else event_time
+                    time_diff_days = (gap_time - datetime_cursor).days
                     # Update the datetime_cursor if the time diff between two neighboring measurements is greater than and
                     # equal to 1 day
                     if self._inpatient_time_token_function and time_diff_days > 0:
@@ -340,10 +342,10 @@ class MedToCehrGPTDatasetMapping(DatasetMappingDecorator):
                         # if the time difference in days is greater than 0, we calculate the hour interval
                         # with respect to the midnight of the day
                         time_diff_hours = (
-                            event_time.hour
+                            gap_time.hour
                             if time_diff_days > 0
                             else int(
-                                (event_time - datetime_cursor).total_seconds() // 3600
+                                (gap_time - datetime_cursor).total_seconds() // 3600
                             )
                         )
 
