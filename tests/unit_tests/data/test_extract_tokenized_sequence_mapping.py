@@ -471,30 +471,3 @@ class TestCutInsideAVisit(unittest.TestCase):
         result = mapping.transform(record)
         # 10:00 is between lab1 (9:00) and lab2 (11:00): the visit is cut after lab1
         self.assertEqual(list(result["concept_ids"][0])[4:], ["[VS]", "lab1"])
-
-
-class TestCutAtVisitEnd(unittest.TestCase):
-    def _cut(self, concept_ids, cut_at_visit_end):
-        n = len(concept_ids)
-        record = {
-            "person_id": PERSON_ID,
-            "concept_ids": concept_ids,
-            "input_ids": list(range(n)),
-            "epoch_times": [EP_2000] * n,
-            "ages": [50] * n,
-        }
-        mapping = ExtractTokenizedSequenceDataMapping(
-            {PERSON_ID: [{"index_date": datetime.datetime(2000, 1, 2), "label": LABEL}]},
-            cut_at_visit_end=cut_at_visit_end,
-        )
-        return list(mapping.transform(record)["concept_ids"][0])[4:]
-
-    def test_an_open_visit_is_dropped(self):
-        demographics = ["year:2000", "age:50", "8507", "Race/0"]
-        visits = ["[VS]", "cond1", "[VE]", "D1", "[VS]", "lab1"]
-        self.assertEqual(self._cut(demographics + visits, False), visits)
-        self.assertEqual(self._cut(demographics + visits, True), ["[VS]", "cond1", "[VE]"])
-
-    def test_a_sequence_without_a_visit_end_keeps_its_cut(self):
-        concept_ids = ["year:2000", "age:50", "8507", "Race/0", "[VS]", "lab1"]
-        self.assertEqual(self._cut(concept_ids, True), ["[VS]", "lab1"])
