@@ -3,11 +3,11 @@ One sample of compute_attention_rollout or compute_gradient_attribution as an HT
 shaded by the scores of its tokens, next to the concepts with the highest scores.
 
     python -m cehrgpt.explainability.plot_sample <parquet file or its train/ or test/ folder>
-        [--label 1] [--subject_id N] [--index 0] [--exclude_prompt] [--concept_csv CONCEPT.csv]
+        [--label 1] [--subject_id N] [--index 0] [--exclude_prompt] [--concept_path CONCEPT.csv]
         [--predictions <probe folder>/test_predictions] [--out sample.html]
 
 A gradient sample is shaded by its signed attribution and has the predicted risk of the probe. For a rollout
-sample, --predictions adds the predicted risk and its rank in the test set. Without --concept_csv, the OMOP
+sample, --predictions adds the predicted risk and its rank in the test set. Without --concept_path, the OMOP
 CONCEPT table as a tab separated file or as parquet (a file or a folder), the concepts are shown by their ids.
 """
 
@@ -31,16 +31,16 @@ def load_parquets(path):
     return pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
 
 
-def concept_names(ids, concept_csv):
+def concept_names(ids, concept_path):
     ids = {c for c in ids if c.isdigit()}
-    if not ids or not concept_csv:
+    if not ids or not concept_path:
         return {}
     names = {}
     columns = ["concept_id", "concept_name", "domain_id"]
-    if os.path.isdir(concept_csv) or concept_csv.endswith(".parquet"):
-        chunks = [pd.read_parquet(concept_csv, columns=columns).astype({"concept_id": str})]
+    if os.path.isdir(concept_path) or concept_path.endswith(".parquet"):
+        chunks = [pd.read_parquet(concept_path, columns=columns).astype({"concept_id": str})]
     else:
-        chunks = pd.read_csv(concept_csv, sep="\t", usecols=columns, dtype=str, chunksize=2_000_000, quoting=3,
+        chunks = pd.read_csv(concept_path, sep="\t", usecols=columns, dtype=str, chunksize=2_000_000, quoting=3,
                              on_bad_lines="skip")
     for chunk in chunks:
         chunk = chunk[chunk.concept_id.isin(ids)]
@@ -136,7 +136,7 @@ def main():
     p.add_argument("--top", type=int, default=30)
     p.add_argument("--color_by", choices=["importance", "lift", "attribution"], default="importance",
                    help="the shading the page opens with, and the ranking of the table")
-    p.add_argument("--concept_csv", help="the OMOP CONCEPT table, tab separated or parquet, for the names of the concepts")
+    p.add_argument("--concept_path", help="the OMOP CONCEPT table, tab separated or parquet, for the names of the concepts")
     p.add_argument("--out", default="sample.html")
     a = p.parse_args()
 
@@ -175,7 +175,7 @@ def main():
     # Older rollout files have no values
     values = s.get("values")
     values = list(values) if isinstance(values, (list, np.ndarray)) else [None] * len(tokens)
-    names = concept_names(tokens + [v for v in values if isinstance(v, str)], a.concept_csv)
+    names = concept_names(tokens + [v for v in values if isinstance(v, str)], a.concept_path)
     lift = imp / base
     # The prompt, when excluded, is shown neutral; |log2 lift| is capped at 3 (8 times the baseline)
     lift[:start] = 1.0
