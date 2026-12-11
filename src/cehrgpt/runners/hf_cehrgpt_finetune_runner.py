@@ -362,8 +362,6 @@ def main():
         # Load the dataset from disk again in torch distributed training
         processed_dataset = load_prepared_dataset(prepared_ds_path)
 
-    if "tuning" in processed_dataset:
-        processed_dataset["validation"] = processed_dataset.pop("tuning")
     # The patient splits decide train and validation; without them a missing validation split is drawn at random
     if "validation" not in processed_dataset or cehrgpt_args.patient_splits_path:
         processed_dataset = add_validation_split(
