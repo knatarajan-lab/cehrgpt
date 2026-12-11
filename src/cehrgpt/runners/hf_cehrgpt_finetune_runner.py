@@ -146,6 +146,7 @@ def load_finetuned_model(
     training_args: TrainingArguments,
     model_name_or_path: str,
     cehrgpt_args: Optional[CehrGPTArguments] = None,
+    random_init: bool = False,
 ) -> CEHRGPTPreTrainedModel:
     if model_args.finetune_model_type == FineTuneModelType.POOLING.value:
         finetune_model_cls = CehrGptForClassification
@@ -159,6 +160,13 @@ def load_finetuned_model(
         requested=cehrgpt_args.force_attn_implementation if cehrgpt_args else None,
     )
     torch_dtype = get_torch_dtype(model_args.torch_dtype)
+    if random_init:
+        # A supervised baseline: the architecture of the checkpoint with newly initialised weights
+        return finetune_model_cls(
+            CEHRGPTConfig.from_pretrained(
+                model_name_or_path, attn_implementation=attn_implementation
+            )
+        )
     # Try to create a new model based on the base model
     try:
         return finetune_model_cls.from_pretrained(
@@ -177,7 +185,11 @@ def model_init(
     tokenizer: CehrGptTokenizer,
 ):
     model = load_finetuned_model(
-        model_args, training_args, model_args.model_name_or_path, cehrgpt_args
+        model_args,
+        training_args,
+        model_args.model_name_or_path,
+        cehrgpt_args,
+        random_init=cehrgpt_args.random_init_backbone,
     )
 
     if cehrgpt_args.class_weights:
