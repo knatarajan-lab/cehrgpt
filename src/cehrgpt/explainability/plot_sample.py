@@ -8,7 +8,7 @@ shaded by the scores of its tokens, next to the concepts with the highest scores
 
 A gradient sample is shaded by its signed attribution and has the predicted risk of the probe. For a rollout
 sample, --predictions adds the predicted risk and its rank in the test set. Without --concept_csv, the OMOP
-CONCEPT table as a tab separated file, the concepts are shown by their ids.
+CONCEPT table as a tab separated file or as parquet (a file or a folder), the concepts are shown by their ids.
 """
 
 import argparse
@@ -36,8 +36,13 @@ def concept_names(ids, concept_csv):
     if not ids or not concept_csv:
         return {}
     names = {}
-    for chunk in pd.read_csv(concept_csv, sep="\t", usecols=["concept_id", "concept_name", "domain_id"],
-                             dtype=str, chunksize=2_000_000, quoting=3, on_bad_lines="skip"):
+    columns = ["concept_id", "concept_name", "domain_id"]
+    if os.path.isdir(concept_csv) or concept_csv.endswith(".parquet"):
+        chunks = [pd.read_parquet(concept_csv, columns=columns).astype({"concept_id": str})]
+    else:
+        chunks = pd.read_csv(concept_csv, sep="\t", usecols=columns, dtype=str, chunksize=2_000_000, quoting=3,
+                             on_bad_lines="skip")
+    for chunk in chunks:
         chunk = chunk[chunk.concept_id.isin(ids)]
         names.update(zip(chunk.concept_id, zip(chunk.concept_name, chunk.domain_id)))
     return names
@@ -131,7 +136,7 @@ def main():
     p.add_argument("--top", type=int, default=30)
     p.add_argument("--color_by", choices=["importance", "lift", "attribution"], default="importance",
                    help="the shading the page opens with, and the ranking of the table")
-    p.add_argument("--concept_csv", help="the OMOP CONCEPT table, tab separated, for the names of the concepts")
+    p.add_argument("--concept_csv", help="the OMOP CONCEPT table, tab separated or parquet, for the names of the concepts")
     p.add_argument("--out", default="sample.html")
     a = p.parse_args()
 
