@@ -136,7 +136,8 @@ def main():
     p.add_argument("--top", type=int, default=30)
     p.add_argument("--color_by", choices=["importance", "lift", "attribution"], default="importance",
                    help="the shading the page opens with, and the ranking of the table")
-    p.add_argument("--concept_path", help="the OMOP CONCEPT table, tab separated or parquet, for the names of the concepts")
+    p.add_argument("--concept_path",
+                   help="the OMOP CONCEPT table, tab separated or parquet, for the names of the concepts")
     p.add_argument("--out", default="sample.html")
     a = p.parse_args()
 
