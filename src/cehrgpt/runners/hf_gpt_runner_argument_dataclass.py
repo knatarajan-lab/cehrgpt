@@ -179,6 +179,12 @@ class CehrGPTArguments:
             "help": "A flag to indicate whether we want to expand the tokenizer for fine-tuning."
         },
     )
+    random_init_backbone: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "Fine-tune from newly initialised weights: only the config is read from model_name_or_path."
+        },
+    )
     hyperparameter_tuning: Optional[bool] = dataclasses.field(
         default=False,
         metadata={"help": "A flag to indicate if we want to do hyperparameter tuning."},
