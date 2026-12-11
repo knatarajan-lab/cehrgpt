@@ -196,44 +196,49 @@ def load_patient_splits(
             f"The patient_splits at {patient_splits_path} contains empty rows"
         )
 
-    split_values = patient_splits.select("split").unique()["split"].to_list()
-    is_split_meds_schema = np.all(
-        [
-            split in split_values
-            for split in [train_split, tuning_split, held_out_split]
-        ]
-    )
-    # Auto-detect whether or not the patient splits follow the MEDS schema or not.
-    is_data_in_meds = (subject_id_field in patient_splits.columns) and is_split_meds_schema
+    # Either id column, and either name of a split: tuning or validation, held_out or test
+    id_field = subject_id_field if subject_id_field in patient_splits.columns else "person_id"
+    patient_splits = patient_splits.filter(pl.col(id_field).is_in(unique_patient_ids))
 
-    patient_splits = patient_splits.filter(
-        pl.col(subject_id_field if is_data_in_meds else "person_id").is_in(
-            unique_patient_ids
-        )
-    )
+    def ids_of(*splits):
+        return patient_splits.filter(pl.col("split").is_in(splits))[id_field].to_list()
 
-    if is_data_in_meds:
-        train_patient_ids = patient_splits.filter(pl.col("split") == train_split)[
-            subject_id_field
-        ].to_list()
-        val_patient_ids = patient_splits.filter(pl.col("split") == tuning_split)[
-            subject_id_field
-        ].to_list()
-        test_patient_ids = patient_splits.filter(pl.col("split") == held_out_split)[
-            subject_id_field
-        ].to_list()
-    else:
-        train_patient_ids = patient_splits.filter(pl.col("split") == "train")[
-            "person_id"
-        ].to_list()
-        val_patient_ids = patient_splits.filter(pl.col("split") == "validation")[
-            "person_id"
-        ].to_list()
-        test_patient_ids = patient_splits.filter(pl.col("split") == "test")[
-            "person_id"
-        ].to_list()
+    train_patient_ids = ids_of(train_split)
+    val_patient_ids = ids_of(tuning_split, "validation")
+    test_patient_ids = ids_of(held_out_split, "test")
 
     return train_patient_ids, val_patient_ids, test_patient_ids
+
+
+def add_validation_split(
+    dataset: DatasetDict,
+    patient_splits_path: Optional[str],
+    validation_split_percentage: float,
+    seed: int,
+) -> DatasetDict:
+    """Move the train samples of the validation persons to a validation split."""
+    person_ids = np.asarray(dataset["train"]["person_id"])
+    unique_person_ids = np.unique(person_ids)
+    val_patient_ids = None
+    if patient_splits_path:
+        _, val_patient_ids, _ = load_patient_splits(
+            patient_splits_path, unique_person_ids.tolist()
+        )
+    if not val_patient_ids:
+        # No validation persons in the patient splits: a random share of the train persons
+        LOG.info("Splitting the train persons at random into train and validation")
+        val_patient_ids = np.random.default_rng(seed).choice(
+            unique_person_ids,
+            int(len(unique_person_ids) * validation_split_percentage),
+            replace=False,
+        )
+    is_validation = np.isin(person_ids, val_patient_ids)
+    # Row selection only: the prepared dataset on disk is not rewritten
+    return DatasetDict({
+        **dataset,
+        "train": dataset["train"].select(np.flatnonzero(~is_validation)),
+        "validation": dataset["train"].select(np.flatnonzero(is_validation)),
+    })
 
 
 def create_dataset_splits(
