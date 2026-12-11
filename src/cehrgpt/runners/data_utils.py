@@ -216,16 +216,25 @@ def add_validation_split(
     validation_split_percentage: float,
     seed: int,
 ) -> DatasetDict:
-    """Move the train samples of the validation persons to a validation split."""
-    person_ids = np.asarray(dataset["train"]["person_id"])
+    """
+    The train and validation splits by person.
+
+    The patient splits decide when they name validation persons of the cohort. Otherwise an existing
+    validation split is kept, and without one a random share of the train persons becomes it.
+    """
+    pooled = concatenate_datasets(
+        [dataset[split] for split in ("train", "validation") if split in dataset]
+    )
+    person_ids = np.asarray(pooled["person_id"])
     unique_person_ids = np.unique(person_ids)
-    val_patient_ids = None
+    val_patient_ids, test_patient_ids = None, []
     if patient_splits_path:
-        _, val_patient_ids, _ = load_patient_splits(
+        _, val_patient_ids, test_patient_ids = load_patient_splits(
             patient_splits_path, unique_person_ids.tolist()
         )
     if not val_patient_ids:
-        # No validation persons in the patient splits: a random share of the train persons
+        if "validation" in dataset:
+            return dataset
         LOG.info("Splitting the train persons at random into train and validation")
         val_patient_ids = np.random.default_rng(seed).choice(
             unique_person_ids,
@@ -233,11 +242,17 @@ def add_validation_split(
             replace=False,
         )
     is_validation = np.isin(person_ids, val_patient_ids)
+    # A person the patient splits hold out is not trained on
+    is_held_out = np.isin(person_ids, test_patient_ids)
+    if is_held_out.any():
+        LOG.warning(
+            "%s train and validation samples of held-out persons are left out", is_held_out.sum()
+        )
     # Row selection only: the prepared dataset on disk is not rewritten
     return DatasetDict({
         **dataset,
-        "train": dataset["train"].select(np.flatnonzero(~is_validation)),
-        "validation": dataset["train"].select(np.flatnonzero(is_validation)),
+        "train": pooled.select(np.flatnonzero(~is_validation & ~is_held_out)),
+        "validation": pooled.select(np.flatnonzero(is_validation)),
     })
 
 

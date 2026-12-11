@@ -364,8 +364,8 @@ def main():
 
     if "tuning" in processed_dataset:
         processed_dataset["validation"] = processed_dataset.pop("tuning")
-    # A tokenized dataset without a validation split: take it from the patient splits, or at random
-    if "validation" not in processed_dataset:
+    # The patient splits decide train and validation; without them a missing validation split is drawn at random
+    if "validation" not in processed_dataset or cehrgpt_args.patient_splits_path:
         processed_dataset = add_validation_split(
             processed_dataset,
             cehrgpt_args.patient_splits_path,
