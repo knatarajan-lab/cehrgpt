@@ -18,10 +18,8 @@ from cehrbert.runners.hf_runner_argument_dataclass import (
     ModelArguments,
 )
 from cehrbert.runners.runner_util import (
-    generate_prepared_ds_path,
     get_last_hf_checkpoint,
 )
-from datasets import load_from_disk
 from peft import LoraConfig, PeftModel, get_peft_model
 from scipy.special import expit as sigmoid
 from torch.utils.data import DataLoader
@@ -53,8 +51,11 @@ from cehrgpt.models.hf_cehrgpt import (
 from cehrgpt.models.pretrained_embeddings import PretrainedEmbeddings
 from cehrgpt.models.tokenization_hf_cehrgpt import CehrGptTokenizer
 from cehrgpt.runners.data_utils import (
+    add_validation_split,
     extract_cohort_sequences,
+    generate_cohort_prepared_ds_path,
     get_torch_dtype,
+    load_prepared_dataset,
     prepare_finetune_dataset,
 )
 from cehrgpt.runners.gpt_runner_util import (
@@ -146,6 +147,7 @@ def load_finetuned_model(
     training_args: TrainingArguments,
     model_name_or_path: str,
     cehrgpt_args: Optional[CehrGPTArguments] = None,
+    random_init: bool = False,
 ) -> CEHRGPTPreTrainedModel:
     if model_args.finetune_model_type == FineTuneModelType.POOLING.value:
         finetune_model_cls = CehrGptForClassification
@@ -159,6 +161,13 @@ def load_finetuned_model(
         requested=cehrgpt_args.force_attn_implementation if cehrgpt_args else None,
     )
     torch_dtype = get_torch_dtype(model_args.torch_dtype)
+    if random_init:
+        # A supervised baseline: the architecture of the checkpoint with newly initialised weights
+        return finetune_model_cls(
+            CEHRGPTConfig.from_pretrained(
+                model_name_or_path, attn_implementation=attn_implementation
+            )
+        )
     # Try to create a new model based on the base model
     try:
         return finetune_model_cls.from_pretrained(
@@ -177,7 +186,11 @@ def model_init(
     tokenizer: CehrGptTokenizer,
 ):
     model = load_finetuned_model(
-        model_args, training_args, model_args.model_name_or_path, cehrgpt_args
+        model_args,
+        training_args,
+        model_args.model_name_or_path,
+        cehrgpt_args,
+        random_init=cehrgpt_args.random_init_backbone,
     )
 
     if cehrgpt_args.class_weights:
@@ -297,9 +310,7 @@ def _create_finetune_dataset(
 def main():
     cehrgpt_args, data_args, model_args, training_args = parse_runner_args()
     tokenizer = load_pretrained_tokenizer(model_args)
-    prepared_ds_path = generate_prepared_ds_path(
-        data_args, model_args, data_folder=data_args.cohort_folder
-    )
+    prepared_ds_path = generate_cohort_prepared_ds_path(data_args, model_args, cehrgpt_args)
     cache_file_collector = CacheFileCollector()
     processed_dataset = None
 
@@ -309,7 +320,7 @@ def main():
 
     if any(prepared_ds_path.glob("*")):
         LOG.info("Loading prepared dataset from disk at %s...", prepared_ds_path)
-        processed_dataset = load_from_disk(str(prepared_ds_path))
+        processed_dataset = load_prepared_dataset(prepared_ds_path)
         if cehrgpt_args.expand_tokenizer:
             if tokenizer_exists(training_args.output_dir):
                 tokenizer = CehrGptTokenizer.from_pretrained(training_args.output_dir)
@@ -349,7 +360,16 @@ def main():
         )
         tokenizer = CehrGptTokenizer.from_pretrained(tokenizer_name_or_path)
         # Load the dataset from disk again in torch distributed training
-        processed_dataset = load_from_disk(str(prepared_ds_path))
+        processed_dataset = load_prepared_dataset(prepared_ds_path)
+
+    # The patient splits decide train and validation; without them a missing validation split is drawn at random
+    if "validation" not in processed_dataset or cehrgpt_args.patient_splits_path:
+        processed_dataset = add_validation_split(
+            processed_dataset,
+            cehrgpt_args.patient_splits_path,
+            data_args.validation_split_percentage,
+            training_args.seed,
+        )
 
     # Set seed before initializing model.
     set_seed(training_args.seed)

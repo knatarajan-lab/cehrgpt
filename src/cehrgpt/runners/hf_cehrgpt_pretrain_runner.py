@@ -2,17 +2,14 @@ import hashlib
 import os
 from functools import partial
 from pathlib import Path
-from typing import Optional, Union
+from typing import Dict, Optional, Tuple, Union
 
 import datasets
 import numpy as np
 import pandas as pd
 import torch
 import torch.distributed as dist
-from cehrbert.data_generators.hf_data_generator.meds_utils import (
-    CacheFileCollector,
-    create_dataset_from_meds_reader,
-)
+from cehrbert.data_generators.hf_data_generator.meds_utils import CacheFileCollector
 from cehrbert.runners.hf_runner_argument_dataclass import (
     DataTrainingArguments,
     ModelArguments,
@@ -23,8 +20,8 @@ from cehrbert.runners.runner_util import (
     get_meds_extension_path,
 )
 from datasets import Dataset, DatasetDict, IterableDatasetDict, load_from_disk
-from transformers import EarlyStoppingCallback, Trainer, set_seed
-from transformers.trainer_utils import is_main_process
+from transformers import EarlyStoppingCallback, Trainer, TrainerCallback, set_seed
+from transformers.trainer_utils import IntervalStrategy, is_main_process
 from transformers.utils import logging
 
 from cehrgpt.data.hf_cehrgpt_dataset import create_cehrgpt_pretraining_dataset
@@ -37,6 +34,7 @@ from cehrgpt.data.hf_cehrgpt_dataset_collator import (
     SamplePackingCehrGptDataCollator,
 )
 from cehrgpt.data.hf_cehrgpt_dataset_mapping import MedToCehrGPTDatasetMapping
+from cehrgpt.data.meds_dataset import create_meds_dataset
 from cehrgpt.models.config import CEHRGPTConfig
 from cehrgpt.models.hf_cehrgpt import CEHRGPT2LMHeadModel
 from cehrgpt.models.pretrained_embeddings import PretrainedEmbeddings
@@ -70,6 +68,25 @@ class CustomEarlyStoppingCallback(EarlyStoppingCallback):
             self.early_stopping_patience_counter += 1
 
 
+class StopAtStepCallback(TrainerCallback):
+    """
+    Evaluates, saves and stops at a step without shortening the learning rate schedule.
+
+    A short run is then the start of the full run, so short runs of different
+    hyperparameters rank them as the full runs would.
+    """
+
+    def __init__(self, stop_at_step: int):
+        self.stop_at_step = stop_at_step
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if state.global_step >= self.stop_at_step:
+            control.should_evaluate = args.eval_strategy != IntervalStrategy.NO
+            control.should_save = True
+            control.should_training_stop = True
+        return control
+
+
 def tokenizer_exists(tokenizer_name_or_path: str) -> bool:
     # Try to load the pretrained tokenizer
     try:
@@ -78,6 +95,55 @@ def tokenizer_exists(tokenizer_name_or_path: str) -> bool:
     except Exception:
         LOG.info(f"The tokenizer does not exist at {tokenizer_name_or_path}")
         return False
+
+
+def load_concept_names_and_ontology(
+    data_args: DataTrainingArguments,
+    cehrgpt_args: CehrGPTArguments,
+    dataset: Union[Dataset, DatasetDict],
+) -> Tuple[Dict[str, str], Optional[Ontology]]:
+    """The concept names of vocab_dir and, with motor_use_ontology, the ontology of the dataset."""
+    if (
+        cehrgpt_args.include_motor_time_to_event
+        and cehrgpt_args.motor_use_ontology
+        and not cehrgpt_args.vocab_dir
+    ):
+        raise RuntimeError(
+            "The argument include_motor_time_to_event and motor_use_ontology are True, "
+            "but vocab_dir is not specified"
+        )
+
+    ontology: Optional[Ontology] = None
+    concept_name_mapping = {}
+    if cehrgpt_args.vocab_dir:
+        LOG.info("Loading concept data from disk at %s", cehrgpt_args.vocab_dir)
+        concept_pd = pd.read_parquet(
+            os.path.join(cehrgpt_args.vocab_dir, "concept")
+        )
+        for row in concept_pd.itertuples():
+            concept_name_mapping[str(getattr(row, "concept_id"))] = getattr(
+                row, "concept_name"
+            )
+
+        if cehrgpt_args.motor_use_ontology:
+            LOG.info("Creating ontology for MOTOR TTE predictions")
+            # The parent_codes of a MEDS dataset link its own codes to the vocabulary
+            code_metadata_path = os.path.join(
+                os.path.expanduser(data_args.data_folder), "metadata", "codes.parquet"
+            )
+            if not (data_args.is_data_in_meds and os.path.exists(code_metadata_path)):
+                code_metadata_path = None
+            ontology = Ontology(cehrgpt_args.vocab_dir, code_metadata_path)
+            train_val_dataset = datasets.concatenate_datasets(
+                [dataset["train"], dataset["validation"]]
+            )
+            ontology.prune_to_dataset(
+                train_val_dataset,
+                num_proc=data_args.preprocessing_num_workers,
+                batch_size=data_args.preprocessing_batch_size,
+                remove_ontologies={"SPL", "HemOnc", "LOINC"},
+            )
+    return concept_name_mapping, ontology
 
 
 def load_and_create_tokenizer(
@@ -89,40 +155,9 @@ def load_and_create_tokenizer(
     # Try to load the pretrained tokenizer
     tokenizer_abspath = os.path.expanduser(model_args.tokenizer_name_or_path)
     if not tokenizer_exists(tokenizer_abspath):
-        if (
-            cehrgpt_args.include_motor_time_to_event
-            and cehrgpt_args.motor_use_ontology
-            and not cehrgpt_args.vocab_dir
-        ):
-            raise RuntimeError(
-                "The argument include_motor_time_to_event and motor_use_ontology are True, "
-                "but vocab_dir is not specified"
-            )
-
-        ontology: Optional[Ontology] = None
-        concept_name_mapping = {}
-        if cehrgpt_args.vocab_dir:
-            LOG.info("Loading concept data from disk at %s", cehrgpt_args.vocab_dir)
-            concept_pd = pd.read_parquet(
-                os.path.join(cehrgpt_args.vocab_dir, "concept")
-            )
-            for row in concept_pd.itertuples():
-                concept_name_mapping[str(getattr(row, "concept_id"))] = getattr(
-                    row, "concept_name"
-                )
-
-            if cehrgpt_args.motor_use_ontology:
-                LOG.info("Creating ontology for MOTOR TTE predictions")
-                ontology = Ontology(cehrgpt_args.vocab_dir)
-                train_val_dataset = datasets.concatenate_datasets(
-                    [dataset["train"], dataset["validation"]]
-                )
-                ontology.prune_to_dataset(
-                    train_val_dataset,
-                    num_proc=data_args.preprocessing_num_workers,
-                    batch_size=data_args.preprocessing_batch_size,
-                    remove_ontologies={"SPL", "HemOnc", "LOINC"},
-                )
+        concept_name_mapping, ontology = load_concept_names_and_ontology(
+            data_args, cehrgpt_args, dataset
+        )
 
         LOG.info("Started training the tokenizer ...")
         train_val_dataset = datasets.concatenate_datasets(
@@ -141,6 +176,7 @@ def load_and_create_tokenizer(
             apply_entropy_filter=cehrgpt_args.apply_entropy_filter,
             ontology=ontology,
             min_patient_count=cehrgpt_args.min_patient_count,
+            motor_ancestor_tasks=cehrgpt_args.motor_ancestor_tasks,
         )
         LOG.info("Finished training the tokenizer ...")
         tokenizer.save_pretrained(tokenizer_abspath)
@@ -263,6 +299,8 @@ def load_and_create_model(
             motor_task_prevalence_rates=tokenizer.get_motor_task_prevalence_rates(),
             motor_max_log2_cumulative_hazard=cehrgpt_args.motor_max_log2_cumulative_hazard,
             linear_prob_n_layer=cehrgpt_args.linear_prob_n_layer,
+            motor_head_on_decoder=cehrgpt_args.motor_head_on_decoder,
+            motor_ancestor_tasks=cehrgpt_args.motor_ancestor_tasks,
             ve_token_id=tokenizer.ve_token_id,
             vs_token_id=tokenizer.vs_token_id,
             att_token_ids=tokenizer.att_token_ids,
@@ -439,8 +477,9 @@ def _load_meds_dataset(
                 )
     except FileNotFoundError as e:
         LOG.warning(e)
-        dataset = create_dataset_from_meds_reader(
+        dataset = create_meds_dataset(
             data_args=data_args,
+            rules_file=cehrgpt_args.meds_visit_rules_file,
             dataset_mappings=[
                 MedToCehrGPTDatasetMapping(
                     data_args=data_args,
@@ -466,6 +505,8 @@ def main():
         raise RuntimeError(
             f"sample_packing is not supported when streaming is enabled, please set streaming to False"
         )
+    if cehrgpt_args.motor_ancestor_tasks and not cehrgpt_args.motor_use_ontology:
+        raise RuntimeError("motor_ancestor_tasks requires motor_use_ontology")
 
     if data_args.streaming:
         # This is for disabling the warning message https://github.com/huggingface/transformers/issues/5486
@@ -651,6 +692,9 @@ def main():
         )
         cehrgpt_tokenizer.save_pretrained(tokenizer_save_path)
 
+    if cehrgpt_args.include_motor_time_to_event:
+        cehrgpt_tokenizer.set_motor_ancestor_tasks(cehrgpt_args.motor_ancestor_tasks)
+
     model = load_and_create_model(model_args, cehrgpt_args, cehrgpt_tokenizer)
 
     # Try to update motor tte vocab size if the new configuration is different from the existing one
@@ -669,6 +713,21 @@ def main():
                 model.config,
                 "linear_prob_n_layer",
                 cehrgpt_args.linear_prob_n_layer,
+            )
+        # A MOTOR head built below (new, or a new vocab size) follows the flag;
+        # a loaded head's weights fix where it sits
+        motor_tte_vocab_size = cehrgpt_tokenizer.motor_tte_vocab_size
+        if motor_tte_vocab_size and (
+            model.motor_tte is None
+            or model.config.motor_tte_vocab_size != motor_tte_vocab_size
+        ):
+            model.config.motor_head_on_decoder = cehrgpt_args.motor_head_on_decoder
+        elif model.config.motor_head_on_decoder != cehrgpt_args.motor_head_on_decoder:
+            LOG.warning(
+                "motor_head_on_decoder=%s was requested but the loaded model has %s; "
+                "keeping the loaded model's setting",
+                cehrgpt_args.motor_head_on_decoder,
+                model.config.motor_head_on_decoder,
             )
         if getattr(model.config, "motor_time_bins", None) is None:
             setattr(
@@ -742,6 +801,8 @@ def main():
         callbacks.append(
             InstabilityProbe(every=cehrgpt_args.instability_probe_every)
         )
+    if cehrgpt_args.stop_at_step > 0:
+        callbacks.append(StopAtStepCallback(cehrgpt_args.stop_at_step))
     if cehrgpt_args.profile_gpu_steps > 0:
         callbacks.append(
             GpuProfileCallback(
