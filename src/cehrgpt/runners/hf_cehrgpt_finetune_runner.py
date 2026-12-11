@@ -51,6 +51,7 @@ from cehrgpt.models.hf_cehrgpt import (
 from cehrgpt.models.pretrained_embeddings import PretrainedEmbeddings
 from cehrgpt.models.tokenization_hf_cehrgpt import CehrGptTokenizer
 from cehrgpt.runners.data_utils import (
+    add_validation_split,
     extract_cohort_sequences,
     generate_cohort_prepared_ds_path,
     get_torch_dtype,
@@ -360,6 +361,15 @@ def main():
         tokenizer = CehrGptTokenizer.from_pretrained(tokenizer_name_or_path)
         # Load the dataset from disk again in torch distributed training
         processed_dataset = load_prepared_dataset(prepared_ds_path)
+
+    # The patient splits decide train and validation; without them a missing validation split is drawn at random
+    if "validation" not in processed_dataset or cehrgpt_args.patient_splits_path:
+        processed_dataset = add_validation_split(
+            processed_dataset,
+            cehrgpt_args.patient_splits_path,
+            data_args.validation_split_percentage,
+            training_args.seed,
+        )
 
     # Set seed before initializing model.
     set_seed(training_args.seed)
