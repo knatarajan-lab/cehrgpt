@@ -1,4 +1,5 @@
 import random
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -25,6 +26,24 @@ from cehrgpt.models.tokenization_hf_cehrgpt import CehrGptTokenizer
 TIME_TO_EVENT_MAX_TIME = 3650
 INPATIENT_STAY_DURATION_LIMIT = 30
 LOG = logging.get_logger("transformers")
+# The inputs that have one entry per token in the patient sequence
+PER_TOKEN_KEYS = (
+    "input_ids",
+    "attention_mask",
+    "ages",
+    "epoch_times",
+    "value_indicators",
+    "values",
+    "time_to_visits",
+)
+
+
+def has_demographic_prompt(concept_ids: List[str]) -> bool:
+    return (
+        len(concept_ids) >= DEMOGRAPHIC_PROMPT_SIZE
+        and concept_ids[0].lower().startswith("year")
+        and concept_ids[1].lower().startswith("age")
+    )
 
 
 class CehrGptDataProcessor(DatasetMapping):
@@ -40,9 +59,11 @@ class CehrGptDataProcessor(DatasetMapping):
         pretraining: bool = True,
         include_demographics: bool = False,
         add_linear_prob_token: bool = False,
+        reverse_sequence: bool = False,
     ):
         self.tokenizer = tokenizer
         self.max_length = max_length
+        self.reverse_sequence = reverse_sequence
 
         try:
             self.vs_token_id = tokenizer.vs_token_id
@@ -101,7 +122,29 @@ class CehrGptDataProcessor(DatasetMapping):
             if is_clinical_event(token):
                 self.is_clinical_event_array[i] = True
 
+        # The ages and the years that have a token. The vocabulary is built from the prompts at the
+        # start of a record, so an age or a year at the end of a record may have none
+        self.vocab_ages = self._collect_vocab_numbers("age:")
+        self.vocab_years = self._collect_vocab_numbers("year:")
+
         LOG.info(f"Processed {n_vocab} vocabulary tokens")
+
+    def _collect_vocab_numbers(self, prefix: str) -> np.ndarray:
+        numbers = []
+        for token in self.vocab_tokens:
+            if token.lower().startswith(prefix):
+                try:
+                    numbers.append(int(token.split(":")[1]))
+                except ValueError:
+                    continue
+        return np.asarray(sorted(numbers), dtype=int)
+
+    @staticmethod
+    def _closest(numbers: np.ndarray, value: int) -> int:
+        """Return the entry of numbers that is closest to value, or value when there is none."""
+        if len(numbers) == 0:
+            return value
+        return int(numbers[np.abs(numbers - value).argmin()])
 
     @staticmethod
     def _convert_time_to_event(concept_ids):
@@ -165,13 +208,105 @@ class CehrGptDataProcessor(DatasetMapping):
                 input_ids, skip_special_tokens=False
             )
         example["ages"] = pd.Series(example["ages"]).ffill().tolist()
+        # Slicing can drop the demographic prompt, and the reversed sequence needs its gender and race
+        demographic_prompt = list(example["concept_ids"][:DEMOGRAPHIC_PROMPT_SIZE])
         example = self.slice_out_input_sequence(example)
         # Add the motor labels
         if self.include_motor_time_to_event:
             motor_inputs = self.create_time_to_event_labels(example)
             example.update(motor_inputs)
+        if self.reverse_sequence:
+            example = self.reverse_token_order(example, demographic_prompt)
         del example["concept_ids"]
         return example
+
+    def reverse_token_order(
+        self, record: Dict[str, Any], demographic_prompt: List[str]
+    ) -> Dict[str, Any]:
+        """
+        Rewrite a sliced record so that it reads from the latest token to the earliest.
+
+        The reversed sequence keeps the shape of a forward one, a demographic prompt, then the
+        clinical tokens, then [END]:
+
+        - The prompt is year, age, gender, race, where the year and the age are the ones at the
+          latest token that was kept. Generation can then be conditioned on the demographics.
+        - The clinical tokens are flipped. A value stays on the position of its concept.
+        - [END] closes the sequence when the slice reaches the start of the record, it marks that
+          there is no earlier history. The forward [END] and the forward prompt are dropped.
+
+        This runs after truncation, so the clinical tokens are the ones a forward model would see.
+        A record that does not start with a demographic prompt is flipped as it is.
+        """
+        if not has_demographic_prompt(demographic_prompt):
+            for key in PER_TOKEN_KEYS:
+                if key in record:
+                    # Copy, torch cannot build a tensor from an array with a negative stride
+                    record[key] = np.asarray(record[key])[::-1].copy()
+            return record
+
+        concept_ids = list(record["concept_ids"])
+        input_ids = np.asarray(record["input_ids"])
+        ages = np.asarray(record["ages"])
+        epoch_times = np.asarray(record["epoch_times"])
+
+        # The range of the clinical tokens, without the forward prompt and the forward [END]
+        reaches_record_start = (
+            concept_ids[:DEMOGRAPHIC_PROMPT_SIZE] == demographic_prompt
+        )
+        body_start = DEMOGRAPHIC_PROMPT_SIZE if reaches_record_start else 0
+        body_end = len(input_ids)
+        if body_end > body_start and input_ids[-1] == self.tokenizer.end_token_id:
+            body_end -= 1
+
+        if body_end > body_start:
+            end_age = int(ages[body_end - 1])
+            end_time = float(epoch_times[body_end - 1])
+            end_year = datetime.fromtimestamp(end_time, tz=timezone.utc).year
+            start_age = ages[body_start]
+            start_time = epoch_times[body_start]
+            year_token = f"year:{self._closest(self.vocab_years, end_year)}"
+            age_token = f"age:{self._closest(self.vocab_ages, end_age)}"
+        else:
+            # There is no clinical token, the end of the record is its start
+            end_age = start_age = int(ages[0]) if len(ages) > 0 else 0
+            end_time = start_time = float(epoch_times[0]) if len(epoch_times) else 0.0
+            year_token, age_token = demographic_prompt[:2]
+
+        prompt_ids = self.tokenizer.encode(
+            [year_token, age_token, demographic_prompt[2], demographic_prompt[3]]
+        )
+        end_ids = [self.tokenizer.end_token_id] if reaches_record_start else []
+
+        def rebuild(key, prompt_value, end_value, dtype):
+            return np.concatenate(
+                [
+                    np.full([DEMOGRAPHIC_PROMPT_SIZE], prompt_value),
+                    np.asarray(record[key])[body_start:body_end][::-1],
+                    np.full([len(end_ids)], end_value),
+                ]
+            ).astype(dtype)
+
+        record["input_ids"] = np.concatenate(
+            [prompt_ids, input_ids[body_start:body_end][::-1], end_ids]
+        ).astype(np.int32)
+        record["ages"] = rebuild("ages", end_age, start_age, np.int32)
+        record["epoch_times"] = rebuild(
+            "epoch_times", end_time, start_time, np.float32
+        )
+        if "attention_mask" in record:
+            record["attention_mask"] = np.ones_like(record["input_ids"])
+        if self.include_values:
+            record["value_indicators"] = rebuild(
+                "value_indicators", False, False, np.bool_
+            )
+            pad_value = self.tokenizer.pad_value_token_id
+            record["values"] = rebuild("values", pad_value, pad_value, np.int32)
+        if self.include_ttv_prediction:
+            record["time_to_visits"] = rebuild(
+                "time_to_visits", -100.0, -100.0, np.float32
+            )
+        return record
 
     def update_inputs_based_on_indexes(
         self,

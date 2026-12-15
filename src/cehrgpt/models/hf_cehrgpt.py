@@ -1665,6 +1665,8 @@ class CEHRGPT2LMHeadModel(CEHRGPTPreTrainedModel):
         batched_time_delta = np.zeros((batch_size,), dtype=np.float32)
         batched_ages = model_kwargs.get("ages", None)
         if batched_ages is None:
+            if self.config.reverse_sequence:
+                raise ValueError("A reversed model needs the ages of the prompt")
             batched_ages = []
             for token_ids in input_ids.detach().cpu():
                 concept_ids = cehrgpt_tokenizer.decode(
@@ -1738,6 +1740,7 @@ class CEHRGPT2LMHeadModel(CEHRGPTPreTrainedModel):
             else:
                 next_tokens = torch.argmax(next_token_scores, dim=-1)
 
+            prev_time_delta = batched_time_delta.copy()
             # TODO: decode to get time tokens and recalculate the age at this time step
             # Look for a potential time token
             for batch_i, next_concept_id in enumerate(
@@ -1750,7 +1753,12 @@ class CEHRGPT2LMHeadModel(CEHRGPTPreTrainedModel):
                         next_concept_id
                     )
 
-            next_age = (base_ages + batched_time_delta // 365).astype(int)[..., None]
+            if self.config.reverse_sequence:
+                # A reversed model gets younger, and a time token keeps the age of the later visit
+                next_age = np.maximum(base_ages - prev_time_delta // 365, 0)
+            else:
+                next_age = base_ages + batched_time_delta // 365
+            next_age = next_age.astype(int)[..., None]
             batched_ages = np.concatenate([batched_ages, next_age], axis=-1)
             model_kwargs["ages"] = torch.tensor(batched_ages).to(input_ids.device)
 

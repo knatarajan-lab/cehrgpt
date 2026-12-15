@@ -172,6 +172,7 @@ class CEHRGPTConfig(PretrainedConfig):
         time_token_loss_weight=1.0,
         time_to_visit_loss_weight=1.0,
         causal_sfm=False,
+        reverse_sequence=False,
         demographics_size=4,
         lab_token_penalty=False,
         lab_token_loss_weight=0.9,
@@ -259,6 +260,8 @@ class CEHRGPTConfig(PretrainedConfig):
         self.motor_num_time_pieces = motor_num_time_pieces
 
         self.causal_sfm = causal_sfm
+        # The model reads the patient sequence from the latest token to the earliest
+        self.reverse_sequence = reverse_sequence
         self.demographics_size = demographics_size
         self.use_pretrained_embeddings = use_pretrained_embeddings
         self.pretrained_embedding_dim = pretrained_embedding_dim

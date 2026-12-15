@@ -139,6 +139,14 @@ def load_and_create_tokenizer(
     return tokenizer
 
 
+def check_reverse_sequence(model_config, cehrgpt_args, model_abspath) -> None:
+    if model_config.reverse_sequence != cehrgpt_args.reverse_sequence:
+        raise RuntimeError(
+            f"reverse_sequence is {cehrgpt_args.reverse_sequence}, but the model at {model_abspath} "
+            f"has reverse_sequence={model_config.reverse_sequence}. A model cannot switch direction"
+        )
+
+
 def load_and_create_model(
     model_args: ModelArguments,
     cehrgpt_args: CehrGPTArguments,
@@ -170,13 +178,14 @@ def load_and_create_model(
                 pretrained_model.resize_position_embeddings(
                     model_args.max_position_embeddings
                 )
-            return pretrained_model
         except Exception as e:
             LOG.error(
                 f"When continue_pretrain is set to True, it assumes that CEHR-GPT has been trained "
                 f"and will be used to pretrain on new datasets. The CEHR-GPT checkpoint must exist at {model_abspath}"
             )
             raise e
+        check_reverse_sequence(pretrained_model.config, cehrgpt_args, model_abspath)
+        return pretrained_model
     try:
         model_config = CEHRGPTConfig.from_pretrained(
             model_abspath, attn_implementation=attn_implementation
@@ -205,6 +214,7 @@ def load_and_create_model(
             token_to_time_token_mapping=tokenizer.token_to_time_token_mapping,
             attn_implementation=attn_implementation,
             causal_sfm=cehrgpt_args.causal_sfm,
+            reverse_sequence=cehrgpt_args.reverse_sequence,
             demographics_size=cehrgpt_args.demographics_size,
             next_token_prediction_loss_weight=cehrgpt_args.next_token_prediction_loss_weight,
             lab_token_penalty=cehrgpt_args.lab_token_penalty,
@@ -238,6 +248,7 @@ def load_and_create_model(
             **model_args_cehrgpt,
         )
 
+    check_reverse_sequence(model_config, cehrgpt_args, model_abspath)
     model = CEHRGPT2LMHeadModel(model_config)
     if tokenizer.pretrained_token_ids:
         model.cehrgpt.update_pretrained_embeddings(
@@ -256,6 +267,15 @@ def main():
     if cehrgpt_args.sample_packing and data_args.streaming:
         raise RuntimeError(
             f"sample_packing is not supported when streaming is enabled, please set streaming to False"
+        )
+
+    if cehrgpt_args.reverse_sequence and (
+        cehrgpt_args.include_motor_time_to_event or cehrgpt_args.causal_sfm
+    ):
+        # Both assume a forward sequence: the MOTOR labels look ahead in time, and causal SFM expects
+        # the demographic prompt in the first positions
+        raise RuntimeError(
+            "reverse_sequence cannot be combined with include_motor_time_to_event or causal_sfm"
         )
 
     if data_args.streaming:
@@ -641,6 +661,7 @@ def main():
             motor_tte_vocab_size=model.config.motor_tte_vocab_size,
             motor_num_time_pieces=cehrgpt_args.motor_num_time_pieces,
             motor_sampling_probability=cehrgpt_args.motor_sampling_probability,
+            reverse_sequence=cehrgpt_args.reverse_sequence,
         ),
         train_dataset=processed_dataset["train"],
         eval_dataset=(

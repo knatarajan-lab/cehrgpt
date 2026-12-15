@@ -368,6 +368,9 @@ def main():
         .eval()
         .to(device)
     )
+    # The collator feeds forward-ordered sequences outside pretraining
+    if cehrgpt_model.config.reverse_sequence:
+        raise ValueError("Features cannot be computed with a reverse_sequence model")
 
     if LINEAR_PROB_TOKEN not in cehrgpt_tokenizer.get_vocab():
         cehrgpt_tokenizer.add_tokens(LINEAR_PROB_TOKEN)

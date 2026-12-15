@@ -27,6 +27,7 @@ class CehrGptDataCollator:
         pretraining: bool = True,
         include_demographics: bool = False,
         add_linear_prob_token: bool = False,
+        reverse_sequence: bool = False,
     ):
         self.tokenizer = tokenizer
         self.max_length = max_length
@@ -82,6 +83,7 @@ class CehrGptDataCollator:
             motor_sampling_probability=motor_sampling_probability,
             pretraining=pretraining,
             add_linear_prob_token=add_linear_prob_token,
+            reverse_sequence=reverse_sequence,
         )
 
     def _try_reverse_tensor(self, tensor: torch.Tensor) -> torch.Tensor:

@@ -301,6 +301,13 @@ class CehrGPTArguments:
         default=0.0,
         metadata={"help": "A flag to indicate whether we want to use sample packing"},
     )
+    reverse_sequence: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "Pretrain on the patient sequence in reverse token order, from the latest token to the earliest. "
+            "Cannot be combined with include_motor_time_to_event or causal_sfm"
+        },
+    )
     vocab_dir: Optional[str] = dataclasses.field(
         default=None,
         metadata={"help": "The directory where the concept data is stored."},
