@@ -60,10 +60,13 @@ class CehrGptDataProcessor(DatasetMapping):
         include_demographics: bool = False,
         add_linear_prob_token: bool = False,
         reverse_sequence: bool = False,
+        random_slice_probability: float = 0.5,
     ):
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.reverse_sequence = reverse_sequence
+        # How often a pretraining sequence that does not fit is cut at a random visit
+        self.random_slice_probability = random_slice_probability
 
         try:
             self.vs_token_id = tokenizer.vs_token_id
@@ -477,7 +480,7 @@ class CehrGptDataProcessor(DatasetMapping):
         if self.pretraining:
             # There is a 50% chance we randomly slice out a portion of the patient history and update the demographic
             # prompt depending on the new starting point
-            if random.random() < 0.5:
+            if random.random() < self.random_slice_probability:
                 start_index, end_index, demographic_tokens = random_slice_gpt_sequence(
                     concept_ids, new_max_length
                 )
