@@ -1,4 +1,5 @@
 import random
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -14,12 +15,15 @@ from cehrgpt.gpt_utils import (
     construct_time_sequence,
     extract_time_interval_in_days,
     extract_time_interval_in_hours,
+    index_numeric_tokens,
     is_att_token,
     is_clinical_event,
     is_inpatient_att_token,
     is_inpatient_hour_token,
+    nearest_numeric_token,
     random_slice_gpt_sequence,
 )
+from cehrgpt.models.special_tokens import OUT_OF_VOCABULARY_TOKEN
 from cehrgpt.models.tokenization_hf_cehrgpt import CehrGptTokenizer
 
 TIME_TO_EVENT_MAX_TIME = 3650
@@ -86,6 +90,7 @@ class CehrGptDataProcessor(DatasetMapping):
         vocab = self.tokenizer.get_vocab()
         self.vocab_to_idx = {token: idx for idx, token in enumerate(vocab.keys())}
         self.vocab_tokens = list(vocab.keys())
+        self.known_numeric_tokens = index_numeric_tokens(vocab)
 
         # Pre-compute boolean arrays for token types
         n_vocab = len(self.vocab_tokens)
@@ -164,9 +169,20 @@ class CehrGptDataProcessor(DatasetMapping):
             input_ids = example["input_ids"]
             if isinstance(input_ids, torch.Tensor):
                 input_ids = input_ids.detach().tolist()
-            example["concept_ids"] = self.tokenizer.decode(
-                input_ids, skip_special_tokens=False
-            )
+            # not decode: it splits the codes at spaces, and a code can hold one
+            concept_ids = self.tokenizer.convert_ids_to_tokens(input_ids)
+            # A year or an age of the prompt that the vocabulary lacks is still in the times and the ages
+            if concept_ids[0] == OUT_OF_VOCABULARY_TOKEN:
+                year = datetime.utcfromtimestamp(float(example["epoch_times"][0])).year
+                concept_ids[0] = f"year:{year}"
+            if concept_ids[1] == OUT_OF_VOCABULARY_TOKEN:
+                concept_ids[1] = f"age:{int(example['ages'][1])}"
+            example["concept_ids"] = concept_ids
+        if not self.pretraining:
+            # A year or an age of the prompt that the vocabulary lacks becomes the one a year away, if there is one
+            for i in range(min(2, len(example["input_ids"]))):
+                if example["input_ids"][i] == self.tokenizer.oov_token_id:
+                    example["input_ids"][i] = self._encode_prompt(example["concept_ids"][i:i + 1])[0]
         example["ages"] = pd.Series(example["ages"]).ffill().bfill().tolist()
         example = self.slice_out_input_sequence(example)
         # Add the motor labels
@@ -175,6 +191,11 @@ class CehrGptDataProcessor(DatasetMapping):
             example.update(motor_inputs)
         del example["concept_ids"]
         return example
+
+    def _encode_prompt(self, tokens) -> List[int]:
+        return self.tokenizer.encode(
+            [nearest_numeric_token(token, self.known_numeric_tokens) for token in tokens]
+        )
 
     def update_inputs_based_on_indexes(
         self,
@@ -208,7 +229,7 @@ class CehrGptDataProcessor(DatasetMapping):
         record["input_ids"] = np.concatenate(
             [
                 (
-                    np.asarray(self.tokenizer.encode(demographic_tokens))
+                    np.asarray(self._encode_prompt(demographic_tokens))
                     if demographic_tokens is not None
                     else self.empty_array
                 ),

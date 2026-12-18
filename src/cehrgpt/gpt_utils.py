@@ -230,6 +230,22 @@ def nearest_known_value(value: int, known_values: Sequence[int]) -> int:
     return after if after - value < value - before else before
 
 
+def nearest_numeric_token(
+    token: str, known_numeric_tokens: Dict[str, List[int]], tolerance: int = 1
+) -> str:
+    """
+    The year or age token (year:2020, age:45) with the closest value of index_numeric_tokens.
+
+    A token with no value within `tolerance` of its own, and any other token, is returned as it is.
+    """
+    prefix, _, number = token.partition(":")
+    try:
+        nearest = nearest_known_value(int(number), known_numeric_tokens[prefix])
+    except (KeyError, ValueError):
+        return token
+    return f"{prefix}:{nearest}" if abs(nearest - int(number)) <= tolerance else token
+
+
 def truncate_history_keeping_demographics(
     concept_ids: List[str],
     max_tokens: int,

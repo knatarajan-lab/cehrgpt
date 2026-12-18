@@ -37,6 +37,7 @@ from cehrgpt.models.hf_cehrgpt import (
 from cehrgpt.models.special_tokens import LINEAR_PROB_TOKEN, RANDOM_TOKEN
 from cehrgpt.models.tokenization_hf_cehrgpt import CehrGptTokenizer
 from cehrgpt.runners.data_utils import (
+    UNUSED_COHORT_COLUMNS,
     extract_cohort_sequences,
     generate_cohort_prepared_ds_path,
     is_complete_prepared_dataset,
@@ -79,7 +80,7 @@ def _ensure_1d(arr: np.ndarray) -> np.ndarray:
 def _create_feature_dataset(data_args, training_args, cehrgpt_args, tokenizer, cache_file_collector):
     """Process the raw data into a tokenized DatasetDict for feature extraction."""
     if cehrgpt_args.tokenized_full_dataset_path is not None:
-        return extract_cohort_sequences(data_args, cehrgpt_args, tokenizer)
+        return extract_cohort_sequences(data_args, cehrgpt_args, tokenizer, UNUSED_COHORT_COLUMNS)
 
     final_splits = prepare_finetune_dataset(
         data_args, training_args, cehrgpt_args, cache_file_collector
@@ -155,6 +156,7 @@ def _load_or_create_prepared_dataset(
                     cehrgpt_tokenizer,
                     prepared_ds_path,
                     cehrgpt_args.cohort_chunk_num_persons,
+                    remove_columns=UNUSED_COHORT_COLUMNS,
                 )
                 LOG.info("Saved the cohort sequences in chunks at %s: %s", prepared_ds_path, chunks)
             else:
