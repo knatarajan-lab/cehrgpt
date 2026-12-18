@@ -56,3 +56,6 @@ flash_attn = [
 xformers = [
     "xformers>=0.0.26,<0.0.28"
 ]
+survival = [
+    "pycox==0.3.0", "torchtuples==0.2.2", "scikit-survival==0.25.0"
+]
