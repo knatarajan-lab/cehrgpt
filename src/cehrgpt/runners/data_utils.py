@@ -622,6 +622,7 @@ def save_cohort_sequences_in_chunks(
     tokenizer: Optional[CehrGptTokenizer],
     output_path: Union[str, Path],
     num_persons_per_chunk: int,
+    remove_columns: Optional[List[str]] = None,
 ) -> Dict[str, List[str]]:
     """
     Slice the cohort sequences out of the tokenized dataset and save them a chunk of persons at a time.
@@ -633,6 +634,7 @@ def save_cohort_sequences_in_chunks(
     load_cohort_sequence_chunks joins the chunks in order, which gives the rows of extract_cohort_sequences.
 
     The file COHORT_CHUNKS_FILE is written last; a folder without it is an interrupted run.
+    remove_columns are left out of the saved chunks.
     """
     if num_persons_per_chunk < 1:
         raise ValueError(f"num_persons_per_chunk must be >= 1, got {num_persons_per_chunk}")
@@ -646,6 +648,7 @@ def save_cohort_sequences_in_chunks(
         for start in range(0, len(ds), num_persons_per_chunk):
             persons = ds.select(range(start, min(start + num_persons_per_chunk, len(ds))))
             sliced = _slice_cohort_sequences(persons, transform, data_args)
+            sliced = sliced.remove_columns([c for c in remove_columns or [] if c in sliced.column_names])
             if len(sliced) > 0:
                 # save_to_disk raises on a dataset without rows
                 name = f"chunk_{len(split_chunks):05d}"

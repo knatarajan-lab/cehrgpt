@@ -164,9 +164,8 @@ class CehrGptDataProcessor(DatasetMapping):
             input_ids = example["input_ids"]
             if isinstance(input_ids, torch.Tensor):
                 input_ids = input_ids.detach().tolist()
-            example["concept_ids"] = self.tokenizer.decode(
-                input_ids, skip_special_tokens=False
-            )
+            # not decode: it splits the codes at spaces, and a code can hold one
+            example["concept_ids"] = self.tokenizer.convert_ids_to_tokens(input_ids)
         example["ages"] = pd.Series(example["ages"]).ffill().bfill().tolist()
         example = self.slice_out_input_sequence(example)
         # Add the motor labels
