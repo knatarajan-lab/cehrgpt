@@ -22,6 +22,13 @@ class CehrGPTArguments:
             "help": "The path to the tokenized dataset created for the full population"
         },
     )
+    cut_at_visit_end: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "With tokenized_full_dataset_path: cut a cohort sequence at the last [VE] before the "
+            "prediction time. A sequence without one is cut at the prediction time."
+        },
+    )
     allow_missing_tokenized_persons: Optional[bool] = dataclasses.field(
         default=False,
         metadata={
@@ -77,6 +84,14 @@ class CehrGPTArguments:
     instability_probe_every: Optional[int] = dataclasses.field(
         default=25,
         metadata={"help": "Step interval for InstabilityProbe logging"},
+    )
+    stop_at_step: int = dataclasses.field(
+        default=0,
+        metadata={
+            "help": "Evaluate, save a checkpoint and stop training at this step, keeping the "
+            "learning rate schedule of the full run (num_train_epochs or max_steps). Training "
+            "resumed from that checkpoint with a larger value continues the same run. 0 disables it."
+        },
     )
     resid_pdrop: Optional[float] = dataclasses.field(
         default=0.1,
@@ -137,7 +152,7 @@ class CehrGPTArguments:
         metadata={"help": "Include inpatient hour token"},
     )
     include_demographics: Optional[bool] = dataclasses.field(
-        default=False,
+        default=True,
         metadata={
             "help": "A flag to indicate whether we want to always include the demographics for the long sequences that are longer than the model context window."
         },
@@ -162,6 +177,12 @@ class CehrGPTArguments:
         default=False,
         metadata={
             "help": "A flag to indicate whether we want to expand the tokenizer for fine-tuning."
+        },
+    )
+    random_init_backbone: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "Fine-tune from newly initialised weights: only the config is read from model_name_or_path."
         },
     )
     hyperparameter_tuning: Optional[bool] = dataclasses.field(
@@ -250,6 +271,14 @@ class CehrGPTArguments:
             "help": "The number of feed forward layers for transforming pretrained embeddings to internal embeddings"
         },
     )
+    meds_visit_rules_file: Optional[str] = dataclasses.field(
+        default=None,
+        metadata={
+            "help": "A yaml file of your own with the rules that make the visits of a MEDS dataset (which events are a "
+            "visit, an admission, an ED admission and a discharge), applied on top of the packaged defaults "
+            "(src/cehrgpt/data/visit_rules/defaults.yaml). See cehrgpt.data.meds_visit_rules."
+        },
+    )
     meds_repartition: Optional[bool] = dataclasses.field(
         default=False,
         metadata={
@@ -324,6 +353,14 @@ class CehrGPTArguments:
             "help": "A flag to indicate whether we want to use motor_use_ontology"
         },
     )
+    motor_ancestor_tasks: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "With motor_use_ontology, an ontology ancestor of the dataset's concepts can be "
+            "a MOTOR task without occurring in the dataset itself. Its events are those of its "
+            "descendants. Only read when the tokenizer is trained"
+        },
+    )
     motor_sampling_probability: Optional[float] = dataclasses.field(
         default=0.0,
         metadata={"help": "A flag to indicate whether we want to use sample packing"},
@@ -331,6 +368,14 @@ class CehrGPTArguments:
     linear_prob_n_layer: Optional[int] = dataclasses.field(
         default=None,
         metadata={"help": "The number of linear prob layers to use."},
+    )
+    motor_head_on_decoder: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "Ablation: put the MOTOR head on the decoder's final hidden state, next to "
+            "the language-model head, instead of on the cross-attention linear prob layers. "
+            "linear_prob_n_layer is then unused."
+        },
     )
     vocab_dir: Optional[str] = dataclasses.field(
         default=None,
@@ -351,6 +396,14 @@ class CehrGPTArguments:
             "help": "Linear probing only: number of worker processes per GPU in --gpu_ids "
             "(or on the single GPU given). More than one worker keeps a GPU busy while the "
             "others are on the CPU, at the cost of one model copy per worker."
+        },
+    )
+    cohort_chunk_num_persons: int = dataclasses.field(
+        default=20000,
+        metadata={
+            "help": "Linear probing with tokenized_full_dataset_path: the cohort sequences are sliced and "
+            "saved this many persons at a time, so that only one chunk's cache files are on disk next "
+            "to the saved slice."
         },
     )
     shard_dataset_path: Optional[str] = dataclasses.field(
@@ -409,6 +462,48 @@ class CehrGPTArguments:
             "and local (last token hidden states) features. The saved vector is then [global | local], twice the "
             "hidden size, and the linear probing can train on the global features, the local features or both "
             "(train_with_cehrgpt_features --feature_sets). Without it only the global features are saved"
+        },
+    )
+    explain_target: Literal["global", "local"] = dataclasses.field(
+        default="global",
+        metadata={
+            "help": "explainability tools: the representation to explain. global is the state "
+            "of the linear probing module, local the state of the last decoder layer at the last token"
+        },
+    )
+    explain_max_samples: Optional[int] = dataclasses.field(
+        default=None,
+        metadata={
+            "help": "explainability tools: a random sample of this many samples of every split "
+            "(all of them by default). The eager attention of the rollout is slow on long sequences"
+        },
+    )
+    explain_subject_id: Optional[List[int]] = dataclasses.field(
+        default=None,
+        metadata={
+            "help": "explainability tools: explain every sample of these subject ids only"
+        },
+    )
+    explain_exclude_prompt: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "explainability tools: summarize without the demographic prompt at the start "
+            "of every sample, the rest renormalized, into *_concept_importance_no_prompt.csv"
+        },
+    )
+    gradient_attribution_probe_dir: Optional[str] = dataclasses.field(
+        default=None,
+        metadata={
+            "help": "compute_gradient_attribution: the folder of the probe on the global features, with its "
+            "feature_processor.pickle and model.pickle (logistic_global/ of train_with_cehrgpt_features)"
+        },
+    )
+    gradient_attribution_test_predictions: Optional[str] = dataclasses.field(
+        default=None,
+        metadata={
+            "help": "compute_gradient_attribution: the folder of the saved test predictions of the probe. "
+            "When given, the probabilities of the probe in torch are compared with them, and the run fails "
+            "when they are apart"
         },
     )
     add_random_token: Optional[bool] = dataclasses.field(
