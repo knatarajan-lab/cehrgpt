@@ -444,10 +444,15 @@ def generate_cohort_prepared_ds_path(
     return prepared_ds_path
 
 
+# The model inputs do not need these: CehrGptDataProcessor rebuilds concept_ids from input_ids
+UNUSED_COHORT_COLUMNS = ["concept_ids", "concept_values", "concept_value_masks", "position_ids"]
+
+
 def extract_cohort_sequences(
     data_args: DataTrainingArguments,
     cehrgpt_args: CehrGPTArguments,
     tokenizer: Optional[CehrGptTokenizer] = None,
+    remove_columns: Optional[List[str]] = None,
 ) -> DatasetDict:
     """
     The cohort sequences sliced out of the tokenized dataset, as cache files next to that dataset.
@@ -459,7 +464,7 @@ def extract_cohort_sequences(
         data_args, cehrgpt_args, tokenizer
     )
     return DatasetDict({
-        split: _slice_cohort_sequences(ds, transform, data_args)
+        split: _slice_cohort_sequences(ds, transform, data_args, remove_columns)
         for split, ds in filtered_tokenized_dataset.items()
     })
 
@@ -596,10 +601,13 @@ def _cohort_persons_and_transform(
 
 
 def _slice_cohort_sequences(
-    ds: Dataset, transform: ExtractTokenizedSequenceDataMapping, data_args: DataTrainingArguments
+    ds: Dataset,
+    transform: ExtractTokenizedSequenceDataMapping,
+    data_args: DataTrainingArguments,
+    remove_columns: Optional[List[str]] = None,
 ) -> Dataset:
-    """Slice the sequences of the persons of ds at their index dates."""
-    return ds.map(
+    """Slice the sequences of the persons of ds at their index dates, without remove_columns."""
+    sliced = ds.map(
         transform.batch_transform,
         batched=True,
         batch_size=data_args.preprocessing_batch_size,
@@ -610,6 +618,7 @@ def _slice_cohort_sequences(
         num_proc=_clamp_num_proc(len(ds), data_args.preprocessing_num_workers, data_args.preprocessing_batch_size),
         remove_columns=ds.column_names,
     )
+    return sliced.remove_columns([c for c in remove_columns or [] if c in sliced.column_names])
 
 
 # Written last by save_cohort_sequences_in_chunks: the chunks of every split, in order
@@ -634,7 +643,6 @@ def save_cohort_sequences_in_chunks(
     load_cohort_sequence_chunks joins the chunks in order, which gives the rows of extract_cohort_sequences.
 
     The file COHORT_CHUNKS_FILE is written last; a folder without it is an interrupted run.
-    remove_columns are left out of the saved chunks.
     """
     if num_persons_per_chunk < 1:
         raise ValueError(f"num_persons_per_chunk must be >= 1, got {num_persons_per_chunk}")
@@ -647,8 +655,7 @@ def save_cohort_sequences_in_chunks(
         split_chunks = []
         for start in range(0, len(ds), num_persons_per_chunk):
             persons = ds.select(range(start, min(start + num_persons_per_chunk, len(ds))))
-            sliced = _slice_cohort_sequences(persons, transform, data_args)
-            sliced = sliced.remove_columns([c for c in remove_columns or [] if c in sliced.column_names])
+            sliced = _slice_cohort_sequences(persons, transform, data_args, remove_columns)
             if len(sliced) > 0:
                 # save_to_disk raises on a dataset without rows
                 name = f"chunk_{len(split_chunks):05d}"

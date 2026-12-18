@@ -51,6 +51,7 @@ from cehrgpt.models.hf_cehrgpt import (
 from cehrgpt.models.pretrained_embeddings import PretrainedEmbeddings
 from cehrgpt.models.tokenization_hf_cehrgpt import CehrGptTokenizer
 from cehrgpt.runners.data_utils import (
+    UNUSED_COHORT_COLUMNS,
     add_validation_split,
     extract_cohort_sequences,
     generate_cohort_prepared_ds_path,
@@ -264,7 +265,7 @@ def _create_finetune_dataset(
     """Process the raw finetuning data into a tokenized DatasetDict and save the tokenizer."""
     # If the full dataset has been pre-tokenized, slice out the cohort sequences directly
     if cehrgpt_args.tokenized_full_dataset_path is not None:
-        return extract_cohort_sequences(data_args, cehrgpt_args, tokenizer)
+        return extract_cohort_sequences(data_args, cehrgpt_args, tokenizer, UNUSED_COHORT_COLUMNS)
 
     final_splits = prepare_finetune_dataset(
         data_args, training_args, cehrgpt_args, cache_file_collector

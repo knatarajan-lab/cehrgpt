@@ -1,4 +1,5 @@
 import random
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -20,6 +21,7 @@ from cehrgpt.gpt_utils import (
     is_inpatient_hour_token,
     random_slice_gpt_sequence,
 )
+from cehrgpt.models.special_tokens import OUT_OF_VOCABULARY_TOKEN
 from cehrgpt.models.tokenization_hf_cehrgpt import CehrGptTokenizer
 
 TIME_TO_EVENT_MAX_TIME = 3650
@@ -165,7 +167,14 @@ class CehrGptDataProcessor(DatasetMapping):
             if isinstance(input_ids, torch.Tensor):
                 input_ids = input_ids.detach().tolist()
             # not decode: it splits the codes at spaces, and a code can hold one
-            example["concept_ids"] = self.tokenizer.convert_ids_to_tokens(input_ids)
+            concept_ids = self.tokenizer.convert_ids_to_tokens(input_ids)
+            # A year or an age of the prompt that the vocabulary lacks is still in the times and the ages
+            if concept_ids[0] == OUT_OF_VOCABULARY_TOKEN:
+                year = datetime.utcfromtimestamp(float(example["epoch_times"][0])).year
+                concept_ids[0] = f"year:{year}"
+            if concept_ids[1] == OUT_OF_VOCABULARY_TOKEN:
+                concept_ids[1] = f"age:{int(example['ages'][1])}"
+            example["concept_ids"] = concept_ids
         example["ages"] = pd.Series(example["ages"]).ffill().bfill().tolist()
         example = self.slice_out_input_sequence(example)
         # Add the motor labels
