@@ -16,7 +16,7 @@ from cehrbert.runners.runner_util import (
     get_meds_extension_path,
     load_parquet_as_dataset,
 )
-from datasets import Dataset, DatasetDict, concatenate_datasets, load_from_disk
+from datasets import Dataset, DatasetDict, Value, concatenate_datasets, load_from_disk
 from meds import held_out_split, subject_id_field, train_split, tuning_split
 from transformers import TrainingArguments
 from transformers.utils import logging
@@ -621,6 +621,18 @@ def _slice_cohort_sequences(
     return sliced.remove_columns([c for c in remove_columns or [] if c in sliced.column_names])
 
 
+# A saved cohort keeps these columns in the smallest integer type that holds their values
+COHORT_COLUMN_DTYPES = {"ages": "int16", "values": "int32", "value_indicators": "int8"}
+
+
+def _narrow_cohort_columns(ds: Dataset) -> Dataset:
+    """ds with the COHORT_COLUMN_DTYPES; map writes a column of its input in the type of the input."""
+    for column, dtype in COHORT_COLUMN_DTYPES.items():
+        if column in ds.column_names:
+            ds = ds.cast_column(column, type(ds.features[column])(Value(dtype)))
+    return ds
+
+
 # Written last by save_cohort_sequences_in_chunks: the chunks of every split, in order
 COHORT_CHUNKS_FILE = "cohort_chunks.json"
 
@@ -659,7 +671,7 @@ def save_cohort_sequences_in_chunks(
             if len(sliced) > 0:
                 # save_to_disk raises on a dataset without rows
                 name = f"chunk_{len(split_chunks):05d}"
-                sliced.save_to_disk(str(output_path / split / name))
+                _narrow_cohort_columns(sliced).save_to_disk(str(output_path / split / name))
                 split_chunks.append(name)
             # the persons share the filter's index file with ds, which the next chunk still reads
             removed = remove_dataset_cache_files(sliced, keep=ds) + remove_dataset_cache_files(persons, keep=ds)
