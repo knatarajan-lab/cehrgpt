@@ -1663,7 +1663,7 @@ class CehrGptTokenizer(PreTrainedTokenizer):
         return concept_tokenizer
 
     def normalize(self, concept_id: str, unit: str, concept_value: float) -> str:
-        if isinstance(concept_value, float):
+        if isinstance(concept_value, (float, np.floating)):
             bins = self._numeric_normalization_bins.get((concept_id, unit), ())
             for start, end, value_bin in bins:
                 if start <= concept_value <= end:

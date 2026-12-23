@@ -502,7 +502,7 @@ class HFCehrGptTokenizationMapping(DatasetMappingDecorator):
             self._concept_tokenizer, protocol=pickle.HIGHEST_PROTOCOL
         )
         self._tokenization_fingerprint = hashlib.sha256(
-            b"cehrgpt-tokenization-v2:" + tokenizer_payload
+            b"cehrgpt-tokenization-v3:" + tokenizer_payload
         ).hexdigest()
 
     def cache_fingerprint(self, dataset_fingerprint: str) -> str:
