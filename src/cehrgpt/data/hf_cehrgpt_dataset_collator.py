@@ -33,6 +33,8 @@ class CehrGptDataCollator:
         open_vocab_assets: Optional[OpenVocabAssets] = None,
         open_vocab_num_questions: int = 512,
         open_vocab_positive_fraction: float = 0.5,
+        open_vocab_hard_negative_fraction: float = 0.0,
+        open_vocab_count_power: float = 0.0,
     ):
         self.tokenizer = tokenizer
         self.max_length = max_length
@@ -95,6 +97,12 @@ class CehrGptDataCollator:
             if not include_motor_time_to_event:
                 raise ValueError("open_vocab_assets needs include_motor_time_to_event")
             self._open_vocab_numbers = self.open_vocab_assets.hierarchy.vocab_numbers(tokenizer.get_vocab())
+            # how the questions of a batch are drawn besides the ones that happen, see sample_questions
+            self._open_vocab_sampling = {"hard_fraction": open_vocab_hard_negative_fraction}
+            if open_vocab_hard_negative_fraction > 0:
+                self._open_vocab_sampling["neighbors"] = self.open_vocab_assets.nearest_rows()
+            if open_vocab_count_power > 0:
+                self._open_vocab_sampling["weights"] = self.open_vocab_assets.sampling_weights(open_vocab_count_power)
         if self.use_sub_time_tokenization:
             token_to_time_token_mapping = tokenizer.token_to_time_token_mapping
             if not token_to_time_token_mapping:
@@ -155,6 +163,7 @@ class CehrGptDataCollator:
             segments,
             self.open_vocab_num_questions,
             self.open_vocab_positive_fraction,
+            **self._open_vocab_sampling,
         )
         return {
             "open_vocab_question_rows": torch.from_numpy(labels.question_rows),

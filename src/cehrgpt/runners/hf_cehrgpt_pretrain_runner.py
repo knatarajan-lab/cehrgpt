@@ -235,7 +235,7 @@ def setup_open_vocab(
         token_ids=vocabulary_concept_ids(tokenizer.get_vocab()),
         concept_counts=(
             read_concept_counts([tokenizer_dir])
-            if cehrgpt_args.open_vocab_min_patient_count > 0
+            if cehrgpt_args.open_vocab_min_patient_count > 0 or cehrgpt_args.open_vocab_count_power > 0
             else None
         ),
         min_patient_count=cehrgpt_args.open_vocab_min_patient_count,
@@ -948,6 +948,8 @@ def main():
             open_vocab_assets=open_vocab_assets,
             open_vocab_num_questions=cehrgpt_args.open_vocab_num_questions,
             open_vocab_positive_fraction=cehrgpt_args.open_vocab_positive_fraction,
+            open_vocab_hard_negative_fraction=cehrgpt_args.open_vocab_hard_negative_fraction,
+            open_vocab_count_power=cehrgpt_args.open_vocab_count_power,
         ),
         train_dataset=processed_dataset["train"],
         eval_dataset=(

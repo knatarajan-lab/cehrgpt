@@ -274,6 +274,9 @@ def sample_questions(
     num_questions: int,
     positive_fraction: float,
     rng: np.random.Generator,
+    neighbors: Optional[np.ndarray] = None,
+    hard_fraction: float = 0.0,
+    weights: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     The rows of the question embeddings asked of one batch.
@@ -281,13 +284,21 @@ def sample_questions(
     A share of the questions (positive_fraction) is drawn from the candidates, the questions that
     happen to some patient of the batch, and the rest uniformly from all questions, so the model sees both
     what happens and what does not. The result has no duplicates and at most num_questions entries.
+
+    With neighbors (per row, the rows of the questions with the closest names), a share hard_fraction is
+    drawn from the neighbors of the chosen candidates that happen to nobody in the batch. With weights
+    (one probability per row), the rest is drawn by them and not uniformly.
     """
     num_questions = min(num_questions, num_rows_total)
     positives = min(int(round(num_questions * positive_fraction)), len(candidate_rows))
     chosen = rng.choice(candidate_rows, size=positives, replace=False) if positives else np.zeros(0, dtype=np.int64)
+    if neighbors is not None and hard_fraction > 0 and len(chosen):
+        near = np.setdiff1d(neighbors[chosen].ravel(), candidate_rows)
+        hard = min(int(round(num_questions * hard_fraction)), len(near), num_questions - len(chosen))
+        chosen = np.concatenate([chosen, rng.choice(near, size=hard, replace=False)])
     missing = num_questions - len(chosen)
     if missing > 0:
-        extra = rng.choice(num_rows_total, size=min(num_rows_total, missing + len(chosen)), replace=False)
+        extra = rng.choice(num_rows_total, size=min(num_rows_total, missing + len(chosen)), replace=False, p=weights)
         extra = extra[~np.isin(extra, chosen)][:missing]
         chosen = np.concatenate([chosen, extra])
     return chosen.astype(np.int64)
@@ -300,6 +311,7 @@ def build_batch_question_labels(
     num_questions: int,
     positive_fraction: float = 0.5,
     rng: Optional[np.random.Generator] = None,
+    **sampling,
 ) -> BatchQuestionLabels:
     """
     The labels of a batch of patients, one question set for all of them.
@@ -310,6 +322,7 @@ def build_batch_question_labels(
             prediction points among the events); the prediction points are the rows of the batch in
             the order of the segments, then of the positions
         num_questions: how many questions to ask, see sample_questions
+        sampling: neighbors, hard_fraction and weights of sample_questions
     """
     rng = rng if rng is not None else np.random.default_rng()
     question_concept_ids = np.asarray(question_concept_ids, dtype=np.int64)
@@ -335,7 +348,7 @@ def build_batch_question_labels(
         candidate_rows = by_id[where[sorted_ids[where] == candidate_ids]]
     else:
         candidate_rows = np.zeros(0, dtype=np.int64)
-    question_rows = sample_questions(candidate_rows, len(question_concept_ids), num_questions, positive_fraction, rng)
+    question_rows = sample_questions(candidate_rows, len(question_concept_ids), num_questions, positive_fraction, rng, **sampling)
     asked = question_concept_ids[question_rows]
 
     all_rows, all_questions, all_times = [], [], []

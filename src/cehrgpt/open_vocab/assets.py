@@ -37,6 +37,7 @@ class OpenVocabAssets:
     embeddings: np.ndarray  # (rows, dimension)
     # the encoder, template and probes of the embeddings (QuestionEmbeddings.embedder), kept by the model
     embedder: Optional[Dict] = None
+    question_counts: Optional[np.ndarray] = None  # patients per row, when the concept counts were read
 
     def __post_init__(self):
         self.question_concept_ids = np.asarray(self.question_concept_ids, dtype=np.int64)
@@ -52,6 +53,25 @@ class OpenVocabAssets:
     @property
     def dim(self) -> int:
         return int(self.embeddings.shape[1])
+
+    def nearest_rows(self, k: int = 16, chunk: int = 512) -> np.ndarray:
+        """For every question, the rows of the k questions with the closest name embeddings (cosine), itself left out."""
+        import torch
+
+        unit = torch.nn.functional.normalize(torch.from_numpy(self.embeddings).float(), dim=1)
+        nearest = []
+        for first in range(0, len(unit), chunk):
+            similarity = unit[first : first + chunk] @ unit.T
+            similarity[torch.arange(len(similarity)), torch.arange(first, first + len(similarity))] = -2.0
+            nearest.append(similarity.topk(min(k, len(unit) - 1), dim=1).indices)
+        return torch.cat(nearest).numpy()
+
+    def sampling_weights(self, power: float) -> np.ndarray:
+        """The probability of each row in a draw by patient count ** power; a question with no count has one patient."""
+        if self.question_counts is None:
+            raise ValueError("sampling by patient count needs the concept counts of the tokenizer")
+        weights = np.maximum(self.question_counts, 1).astype(np.float64) ** power
+        return weights / weights.sum()
 
     @classmethod
     def build(
@@ -69,8 +89,8 @@ class OpenVocabAssets:
             vocab_path: the OHDSI folder with concept/ and concept_ancestor/ (parquet)
             embeddings_dir: the folder of question_embeddings, built from the same universes
             token_ids: the concept ids of the vocabulary of the tokenizer
-            concept_counts: patients per concept in the training data (read_concept_counts), only used
-                with min_patient_count
+            concept_counts: patients per concept in the training data (read_concept_counts), used with
+                min_patient_count and kept per question for sampling_weights
             min_patient_count: keep the questions with at least this many patients; 0 keeps all
         """
         # the encoder libraries are only needed to build the embeddings, not to read them
@@ -90,7 +110,10 @@ class OpenVocabAssets:
                 "were the embeddings built from the universes in universe_dir?"
             )
         LOG.info("%s of the %s question embeddings have concepts of the vocabulary below them and are used", int(keep.sum()), len(keep))
-        return cls(hierarchy, concept_ids[keep], embeddings.embeddings[keep], embeddings.embedder())
+        counts = None
+        if concept_counts is not None:
+            counts = np.array([concept_counts.get(int(c), 0) for c in concept_ids[keep]], dtype=np.int64)
+        return cls(hierarchy, concept_ids[keep], embeddings.embeddings[keep], embeddings.embedder(), counts)
 
 
 def vocabulary_concept_ids(vocab: Iterable[str]) -> Set[int]:

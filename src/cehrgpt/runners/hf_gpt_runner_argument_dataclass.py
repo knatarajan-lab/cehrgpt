@@ -434,6 +434,20 @@ class CehrGPTArguments:
             "the batch; the rest is drawn from all the questions."
         },
     )
+    open_vocab_hard_negative_fraction: float = dataclasses.field(
+        default=0.0,
+        metadata={
+            "help": "The share of the questions of a batch drawn from the questions whose names are closest "
+            "(by embedding) to the ones that happen in the batch, and that happen to nobody in it. 0 draws none."
+        },
+    )
+    open_vocab_count_power: float = dataclasses.field(
+        default=0.0,
+        metadata={
+            "help": "Draw the questions that are not tied to the batch with probability proportional to their "
+            "patient count to this power (from the tokenizer's concept statistics). 0 draws them uniformly."
+        },
+    )
     open_vocab_loss_weight: float = dataclasses.field(
         default=1.0,
         metadata={"help": "The weight of the patient timeline QA loss in the total loss."},
