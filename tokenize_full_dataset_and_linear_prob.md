@@ -106,6 +106,47 @@ scripts/run_linear_prob.sh ... --feature_sets=global,local
   `--report_to wandb` each feature set is its own run, `<cohort>/<model_name>` for `concatenated` and
   `<cohort>/<model_name>/<set>` for the others, in the same group.
 
+### Training on Features That Are Already Extracted
+
+The extraction (the pass through the model) is the expensive step. To train the logistic regressions again on the
+features of an earlier run, for example for another `--feature_sets` or after a failed training, skip it:
+
+```bash
+scripts/run_linear_prob.sh --skip_feature_extraction \
+    --output_dir /path/to/results --model_name my_model --feature_sets=all
+```
+
+Only `--output_dir` is needed (and `--model_name` if it is not the default): no model, dataset or batch size. The cohorts
+are the folders of `--output_dir` that have `<cohort>/<model_name>/features_with_label/{train,test}_features`; the others
+are left out with a message. Cohorts whose results exist are skipped as usual, and the trained models are evaluated with
+`meds-evaluation`. Without the script, `python -m cehrgpt.tools.linear_prob.train_with_cehrgpt_features
+--features_data_dir <cohort>/<model_name> --output_dir <cohort>/<model_name>` does the training for one cohort.
+
+### What a Results Folder Holds
+
+Each of `logistic/`, `logistic_global/` and `logistic_local/` is one probe:
+
+| File | What it is |
+|---|---|
+| `feature_processor.pickle` | the scaler fitted on the training features, and the encoders of the demographics |
+| `model.pickle` | the logistic regression |
+| `metrics.json` | its metrics on the test split |
+| `test_predictions/` | its predictions on the test split |
+
+Results of an earlier version have the scaler next to the folder instead, as `feature_processor.pickle`,
+`feature_processor_global.pickle` and `feature_processor_local.pickle`. Training again in such a folder fits a new
+scaler. To keep the old one, move it into its folder:
+
+```bash
+# Lists what would be moved, under every folder below the one given
+scripts/move_feature_processors.sh /path/to/results
+# Moves them
+scripts/move_feature_processors.sh /path/to/results --apply
+```
+
+Nothing is overwritten, and a scaler without its `logistic*/` folder is left where it is. Run it while no probe is
+being trained in these folders.
+
 ### Reproducible Results
 
 Before the logistic regressions are trained, the training and the test samples are ordered by `subject_id` and
@@ -115,7 +156,7 @@ the feature files, whose names are random. Training twice on the same features g
 The results still differ if the features themselves differ. Each run of the extraction writes new files into
 `features_with_label/`, and the old ones are not removed, so extracting again into the same
 `<cohort>/<model_name>/` folder leaves every sample in the data twice. Use a new output folder, or remove
-`features_with_label/`, `feature_processor*.pickle` and `logistic*/` before extracting again.
+`features_with_label/` and `logistic*/` before extracting again.
 
 ### Evaluating Any Predictions Folder
 

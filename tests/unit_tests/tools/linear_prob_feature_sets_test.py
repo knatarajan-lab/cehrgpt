@@ -93,6 +93,15 @@ class ResolveFeatureSetsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--hidden_size"):
             resolve_feature_sets(["global"], 2 * HIDDEN, None)
 
+    def test_a_hidden_size_that_does_not_fit_the_width_is_an_error(self):
+        # neither the width nor half of it: the vectors would be trained as global features without being them
+        for wrong in (HIDDEN + 1, 3 * HIDDEN, 2 * HIDDEN + 2):
+            with self.assertRaisesRegex(ValueError, "neither the hidden size"):
+                resolve_feature_sets(["global"], 2 * HIDDEN, None, wrong)
+        # the width itself is features that were not combined; half of it is combined
+        self.assertEqual(resolve_feature_sets(["global"], 2 * HIDDEN, None, 2 * HIDDEN), {"global": None})
+        self.assertEqual(resolve_feature_sets(["global"], 2 * HIDDEN, None, HIDDEN)["global"], slice(0, HIDDEN))
+
     def test_a_model_without_a_motor_head_has_the_same_global_and_local_features(self):
         info = dict(COMBINED, global_is_last_hidden_state=True)
         self.assertEqual(list(resolve_feature_sets(None, 2 * HIDDEN, info)), ["concatenated", "global"])
@@ -135,9 +144,8 @@ class TrainFeatureSetsTest(unittest.TestCase):
         train.main(make_args(self.root))
         for folder in ("logistic", "logistic_global", "logistic_local"):
             self.assertTrue((self.root / folder / "test_predictions" / "predictions.parquet").exists(), folder)
-        self.assertTrue((self.root / "feature_processor.pickle").exists())
-        self.assertTrue((self.root / "feature_processor_global.pickle").exists())
-        self.assertTrue((self.root / "feature_processor_local.pickle").exists())
+        for folder in ("logistic", "logistic_global", "logistic_local"):
+            self.assertTrue((self.root / folder / "feature_processor.pickle").exists(), folder)
         concatenated, global_, local = (metrics_of(self.root, f) for f in ("logistic", "logistic_global", "logistic_local"))
         self.assertGreater(global_["roc_auc"], 0.9)
         self.assertLess(local["roc_auc"], 0.65)  # noise only

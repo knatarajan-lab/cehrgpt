@@ -6,7 +6,7 @@ import signal
 import subprocess
 import sys
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields, replace
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import pandas as pd
@@ -24,8 +24,9 @@ from cehrgpt.gpt_utils import (
     index_numeric_tokens,
     is_visit_end,
     is_visit_start,
-    truncate_history_keeping_demographics,
+    truncate_history_keeping_demographics_with_indices,
 )
+from cehrgpt.data.hf_cehrgpt_dataset_mapping import concept_value_bins
 from cehrgpt.models.hf_cehrgpt import CEHRGPT2LMHeadModel
 from cehrgpt.models.tokenization_hf_cehrgpt import CehrGptTokenizer
 from cehrgpt.runners.data_utils import extract_cohort_sequences
@@ -34,7 +35,10 @@ from cehrgpt.runners.gpt_runner_util import (
     resolve_attn_implementation,
 )
 from cehrgpt.runners.hf_gpt_runner_argument_dataclass import CehrGPTArguments
+from cehrgpt.time_to_event.run_manifest import write_run_manifest
 from cehrgpt.time_to_event.time_to_event_model import TimeToEventModel
+from cehrgpt.tokenization.special_tokens import OUT_OF_VOCABULARY_TOKEN
+from cehrgpt.tools.bootstrap_ci import evaluate_predictions
 
 LOG = logging.get_logger("transformers")
 
@@ -52,20 +56,89 @@ class TaskConfig:
     max_new_tokens: int = 128
 
 
-def load_task_config_from_yaml(task_config_yaml_file_path: str) -> TaskConfig:
+def load_task_config_from_yaml(
+    task_config_yaml_file_path: str, overrides: Optional[List[str]] = None
+) -> TaskConfig:
     # Read YAML file
     try:
         with open(task_config_yaml_file_path, "r") as stream:
             task_definition = yaml.safe_load(stream)
-            return TaskConfig(**task_definition)
+            task_config = TaskConfig(**task_definition)
     except (yaml.YAMLError, OSError) as e:
         raise ValueError(
             f"Could not open the task_config yaml file from {task_config_yaml_file_path}"
         ) from e
+    return apply_task_config_overrides(task_config, overrides or [])
+
+
+def apply_task_config_overrides(
+    task_config: TaskConfig, overrides: List[str]
+) -> TaskConfig:
+    """Replace the fields of the task config given as field=value, the value parsed as YAML."""
+    field_names = {field.name for field in fields(TaskConfig)}
+    changes = {}
+    for override in overrides:
+        name, separator, value = override.partition("=")
+        name = name.strip()
+        if not separator or not name:
+            raise ValueError(
+                f"A task config override must look like field=value, got {override!r}"
+            )
+        if name not in field_names:
+            raise ValueError(
+                f"{name!r} is not a task config field, the fields are {sorted(field_names)}"
+            )
+        try:
+            changes[name] = yaml.safe_load(value)
+        except yaml.YAMLError as e:
+            raise ValueError(f"Could not parse the value of {override!r}") from e
+    if changes:
+        LOG.info("Overriding the task config with %s", changes)
+    return replace(task_config, **changes)
+
+
+def encode_prompt_values(
+    record: Dict[str, Any], tokenizer: CehrGptTokenizer
+) -> Optional[Tuple[List[bool], List[int]]]:
+    """
+    The value indicators and value token ids of every concept of a record, as in training.
+
+    A tokenized record (from --tokenized_full_dataset_path) has them as value_indicators and
+    values; the concept_values of a raw record are put in bins with the tokenizer like the
+    training tokenization does. None when the record has no values.
+    """
+    if record.get("value_indicators") is not None and record.get("values") is not None:
+        return (
+            [bool(indicator) for indicator in record["value_indicators"]],
+            [int(value) for value in record["values"]],
+        )
+    if record.get("concept_value_masks") is None:
+        return None
+    value_bins = concept_value_bins(tokenizer, dict(record))
+    value_vocab = tokenizer.get_value_vocab()
+    oov = value_vocab[OUT_OF_VOCABULARY_TOKEN]
+    return (
+        [bool(mask) for mask in record["concept_value_masks"]],
+        [value_vocab.get(value_bin, oov) for value_bin in value_bins],
+    )
 
 
 def get_device():
     return torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+
+
+def get_max_input_length(
+    context_window: int, model_max_length: int, max_new_tokens: int
+) -> int:
+    """Resolve the input cap while reserving model capacity for generation."""
+    if context_window <= 0:
+        raise ValueError("--context_window must be greater than zero.")
+    model_input_capacity = model_max_length - max_new_tokens
+    if model_input_capacity <= 0:
+        raise ValueError(
+            "max_new_tokens must be smaller than the model's maximum sequence length."
+        )
+    return min(context_window, model_input_capacity)
 
 
 def resolve_gpu_ids(gpu_ids: str) -> List[str]:
@@ -169,7 +242,9 @@ def run_on_multiple_gpus(args, gpu_ids: List[str]) -> int:
     """
     cehrgpt_tokenizer = CehrGptTokenizer.from_pretrained(args.tokenizer_folder)
     folder_name = get_cehrgpt_output_folder(args, cehrgpt_tokenizer)
-    task_name = load_task_config_from_yaml(args.task_config).task_name
+    task_name = load_task_config_from_yaml(
+        args.task_config, args.task_config_override
+    ).task_name
     prediction_output_folder_name = os.path.join(
         args.output_folder, folder_name, task_name
     )
@@ -255,6 +330,56 @@ def run_on_multiple_gpus(args, gpu_ids: List[str]) -> int:
     return 0
 
 
+def write_prediction_metrics(args, prediction_output_folder_name: str) -> None:
+    """
+    Write the ROC-AUC and PR-AUC of all the saved predictions, with bootstrap intervals.
+
+    Covers everything in the prediction folder, so also the predictions of earlier sessions of a
+    resumed run. The json goes next to the folder rather than in it, the folder holds only parquet
+    files. The predictions are already saved at this point, so metrics that can't be computed
+    (e.g. a single class) are a warning rather than a failed run.
+    """
+    if args.n_boot <= 0:
+        return
+    try:
+        evaluate_predictions(
+            [prediction_output_folder_name],
+            f"{prediction_output_folder_name}_metrics.json",
+            n_boot=args.n_boot,
+            alpha=args.alpha,
+        )
+    except (ValueError, FileNotFoundError) as e:
+        LOG.warning(
+            "Could not compute the metrics of %s: %s",
+            prediction_output_folder_name,
+            e,
+        )
+
+
+def write_prediction_run_manifest(args) -> None:
+    """
+    Record the code, model, tokenizer, dataset and cohort of this session next to the predictions.
+
+    <task name>_manifest.json, next to the prediction folder like the metrics. Every session of
+    a resumed run adds an entry. A manifest that can't be written is a warning, not a failed run.
+    """
+    task_config = load_task_config_from_yaml(
+        args.task_config, args.task_config_override
+    )
+    manifest_path = os.path.join(
+        args.output_folder,
+        get_cehrgpt_output_folder(
+            args, CehrGptTokenizer.from_pretrained(args.tokenizer_folder)
+        ),
+        f"{task_config.task_name}_manifest.json",
+    )
+    try:
+        write_run_manifest(args, asdict(task_config), manifest_path)
+        LOG.info("Wrote the run manifest to %s", manifest_path)
+    except OSError as e:
+        LOG.warning("Could not write the run manifest %s: %s", manifest_path, e)
+
+
 def split_outcome_events(
     outcome_events: List[Union[str, int]]
 ) -> Tuple[List[int], List[str]]:
@@ -291,12 +416,28 @@ def main(args):
             "--cohort_folder, must be provided."
         )
 
+    # A --gpu_ids worker is part of its parent's session, which has written the manifest
+    if not args.prepared_dataset_path:
+        write_prediction_run_manifest(args)
+
     if args.gpu_ids and not args.prepared_dataset_path:
         gpu_ids = resolve_gpu_ids(args.gpu_ids)
         if len(gpu_ids) > 1:
             exit_code = run_on_multiple_gpus(args, gpu_ids)
             if exit_code:
                 sys.exit(exit_code)
+            write_prediction_metrics(
+                args,
+                os.path.join(
+                    args.output_folder,
+                    get_cehrgpt_output_folder(
+                        args, CehrGptTokenizer.from_pretrained(args.tokenizer_folder)
+                    ),
+                    load_task_config_from_yaml(
+                        args.task_config, args.task_config_override
+                    ).task_name,
+                ),
+            )
             return
         # CUDA has not been initialized yet, so this pins the single requested GPU
         os.environ["CUDA_VISIBLE_DEVICES"] = gpu_ids[0]
@@ -323,7 +464,9 @@ def main(args):
 
     folder_name = get_cehrgpt_output_folder(args, cehrgpt_tokenizer)
 
-    task_config = load_task_config_from_yaml(args.task_config)
+    task_config = load_task_config_from_yaml(
+        args.task_config, args.task_config_override
+    )
     task_name = task_config.task_name
     outcome_events, tokens = split_outcome_events(task_config.outcome_events)
     if tokens and task_config.include_descendants:
@@ -369,6 +512,11 @@ def main(args):
         temp_folder = os.path.join(args.output_folder, folder_name, "temp")
     os.makedirs(prediction_output_folder_name, exist_ok=True)
     os.makedirs(temp_folder, exist_ok=True)
+    # An interrupted worker can leave a lock for a record whose buffered result
+    # never reached parquet.  This worker owns its temp folder, so those locks
+    # are safe to retry; durable .done flags are created only after a flush.
+    for stale_lock in glob.glob(os.path.join(temp_folder, "*.lock")):
+        os.remove(stale_lock)
 
     LOG.info("Loading tokenizer at %s", args.model_folder)
     LOG.info("Loading model at %s", args.model_folder)
@@ -398,6 +546,12 @@ def main(args):
         epsilon_cutoff=args.epsilon_cutoff,
         max_new_tokens=task_config.max_new_tokens,
     )
+    max_input_length = get_max_input_length(
+        context_window=args.context_window,
+        model_max_length=generation_config.max_length,
+        max_new_tokens=generation_config.max_new_tokens,
+    )
+    LOG.info(f"Maximum encoded input length {max_input_length}")
     ts_pred_model = TimeToEventModel(
         tokenizer=cehrgpt_tokenizer,
         model=cehrgpt_model,
@@ -405,6 +559,10 @@ def main(args):
         generation_config=generation_config,
         batch_size=args.batch_size,
         device=get_device(),
+        store_generated_trajectories=args.store_generated_trajectories,
+        max_input_length=max_input_length,
+        reuse_prompt_cache=not args.disable_prompt_cache_reuse,
+        drop_finished_trajectories=args.drop_finished_trajectories,
     )
     if args.prepared_dataset_path:
         test_dataset = load_from_disk(args.prepared_dataset_path)
@@ -413,7 +571,15 @@ def main(args):
     vocab = cehrgpt_tokenizer.get_vocab()
     # The year/age values that exist as tokens, for the rebuilt demographic header
     known_numeric_tokens = index_numeric_tokens(vocab)
+    # The value bin of every value token id, to save the values of the prefixes. decode_value
+    # joins the bins with spaces and splits them again, which breaks on a categorical value
+    # with a space in it.
+    value_bins = {
+        value_id: value_bin
+        for value_bin, value_id in cehrgpt_tokenizer.get_value_vocab().items()
+    }
     tte_outputs = []
+    warned_missing_values = False
     for record in tqdm(test_dataset, total=len(test_dataset)):
         index_date = record["index_date"]
         # extract_cohort_sequences produces index_date as a POSIX timestamp rather than
@@ -427,22 +593,46 @@ def main(args):
             output_folder=temp_folder, sample_id=sample_identifier
         ):
             continue
-        partial_history = record["concept_ids"]
-        # Filter out the tokens that are not in the vocabulary
-        partial_history = [
-            concept_id for concept_id in partial_history
+        concept_ids = record["concept_ids"]
+        # Filter out the tokens that are not in the vocabulary. source_indices[i] is the index
+        # in concept_ids of the i-th prompt token, so the values can follow the tokens kept.
+        source_indices = [
+            index for index, concept_id in enumerate(concept_ids)
             if concept_id in vocab
         ]
+        partial_history = [concept_ids[index] for index in source_indices]
         label = record["label"]
         time_to_event = record["time_to_event"] if "time_to_event" in record else None
-        # Keep the most recent history that leaves room for the tokens to generate. The
-        # demographic header is kept (moved forward in time) and is not part of this budget,
-        # so the prompt can be DEMOGRAPHIC_PROMPT_SIZE tokens longer than the budget.
-        partial_history = truncate_history_keeping_demographics(
+        # Keep the most recent history and move the demographic header forward in time.
+        # prepare_prompt then enforces the exact encoded-token cap, including the header and
+        # any tokenizer-added special tokens.
+        partial_history, kept = truncate_history_keeping_demographics_with_indices(
             partial_history,
-            generation_config.max_length - generation_config.max_new_tokens,
+            max_input_length,
             known_numeric_tokens,
         )
+        source_indices = [source_indices[index] for index in kept]
+        partial_history, kept = ts_pred_model.prepare_prompt_with_indices(
+            partial_history
+        )
+        source_indices = [source_indices[index] for index in kept]
+        prompt_value_indicators, prompt_values = None, None
+        if ts_pred_model.include_values:
+            # The model reads the value of every lab token like in training; without them
+            # the labs of the history would be read as if they had no value
+            encoded_values = encode_prompt_values(record, cehrgpt_tokenizer)
+            if encoded_values is None:
+                if not warned_missing_values:
+                    LOG.warning(
+                        "The model includes values but the dataset has no values, the labs "
+                        "of the histories are read as if they had no value"
+                    )
+                    warned_missing_values = True
+            else:
+                prompt_value_indicators = [
+                    encoded_values[0][index] for index in source_indices
+                ]
+                prompt_values = [encoded_values[1][index] for index in source_indices]
 
         concept_time_to_event = ts_pred_model.predict_time_to_events(
             partial_history,
@@ -452,6 +642,8 @@ def main(args):
             task_config.prediction_window_end,
             args.debug,
             args.max_n_trial,
+            value_indicators=prompt_value_indicators,
+            values=prompt_values,
         )
         visit_counter = sum([int(is_visit_end(_)) for _ in partial_history])
         predicted_boolean_probability = (
@@ -462,6 +654,7 @@ def main(args):
         )
         tte_outputs.append(
             {
+                "_sample_identifier": sample_identifier,
                 "subject_id": record["person_id"],
                 "prediction_time": index_date,
                 "visit_counter": visit_counter,
@@ -473,19 +666,35 @@ def main(args):
                     asdict(concept_time_to_event) if concept_time_to_event else None
                 ),
                 "prefix": list(partial_history),
+                # The value bin of every token of prefix, BIN:NONE for the tokens without a
+                # value; None when the model or the dataset has no values
+                "prefix_values": (
+                    [value_bins.get(value_id) for value_id in prompt_values]
+                    if prompt_values is not None
+                    else None
+                ),
             }
         )
-        delete_lock_create_processed_flag(
-            output_folder=temp_folder, sample_id=sample_identifier
-        )
         flush_to_disk_if_full(
-            tte_outputs, prediction_output_folder_name, args.buffer_size
+            tte_outputs,
+            prediction_output_folder_name,
+            args.buffer_size,
+            temp_folder,
         )
 
     # Final flush
-    flush_to_disk_if_full(tte_outputs, prediction_output_folder_name, args.buffer_size)
+    flush_to_disk_if_full(
+        tte_outputs,
+        prediction_output_folder_name,
+        args.buffer_size,
+        temp_folder,
+        force=True,
+    )
     # Remove the temp folder
     shutil.rmtree(temp_folder)
+    # A --gpu_ids worker only has its shard, the parent computes the metrics of all of them
+    if not args.prepared_dataset_path:
+        write_prediction_metrics(args, prediction_output_folder_name)
 
 
 def delete_lock_create_processed_flag(output_folder: str, sample_id: str):
@@ -566,9 +775,13 @@ def filter_out_existing_results(
 
 
 def flush_to_disk_if_full(
-    tte_outputs: List[Dict[str, Any]], prediction_output_folder_name, buffer_size: int
+    tte_outputs: List[Dict[str, Any]],
+    prediction_output_folder_name: str,
+    buffer_size: int,
+    temp_folder: str,
+    force: bool = False,
 ) -> None:
-    if len(tte_outputs) >= buffer_size:
+    if tte_outputs and (force or len(tte_outputs) >= buffer_size):
         LOG.info(
             "%s: Flushing time to visit predictions to disk", datetime.datetime.now()
         )
@@ -587,8 +800,14 @@ def flush_to_disk_if_full(
                 "time_to_event",
                 "trials",
                 "prefix",
+                "prefix_values",
             ],
         ).to_parquet(output_parquet_file)
+        for output in tte_outputs:
+            delete_lock_create_processed_flag(
+                output_folder=temp_folder,
+                sample_id=output["_sample_identifier"],
+            )
         tte_outputs.clear()
 
 
@@ -674,12 +893,61 @@ def create_arg_parser():
         "--task_config", dest="task_config", action="store", required=True
     )
     base_arg_parser.add_argument(
+        "--task_config_override",
+        dest="task_config_override",
+        action="append",
+        default=[],
+        metavar="FIELD=VALUE",
+        help="Replace a field of --task_config, e.g. prediction_window_end=730 or "
+        "outcome_events=[CPT4/33510]. The value is parsed as YAML. Repeat it to replace "
+        "several fields.",
+    )
+    base_arg_parser.add_argument(
         "--concept_ancestor", dest="concept_ancestor", action="store", required=False
     )
     base_arg_parser.add_argument(
         "--debug",
         dest="debug",
         action="store_true",
+    )
+    base_arg_parser.add_argument(
+        "--store_generated_trajectories",
+        action="store_true",
+        help="Persist raw generated token trajectories in the prediction parquet files.",
+    )
+    base_arg_parser.add_argument(
+        "--disable_prompt_cache_reuse",
+        dest="disable_prompt_cache_reuse",
+        action="store_true",
+        help="Encode the prompt again for every batch of samples and every trial of a patient, "
+        "instead of keeping its KV cache from the first batch. Slower, for comparing against "
+        "the predictions of the earlier behavior.",
+    )
+    base_arg_parser.add_argument(
+        "--drop_finished_trajectories",
+        dest="drop_finished_trajectories",
+        action="store_true",
+        help="Stop running the model on the trajectories whose outcome is determined, which "
+        "otherwise stay in the batch until the last one is. With bfloat16 flash attention a "
+        "batch of fewer rows does not compute exactly the same numbers, so the trajectories "
+        "are not the ones generated without it.",
+    )
+    base_arg_parser.add_argument(
+        "--n_boot",
+        dest="n_boot",
+        action="store",
+        type=int,
+        default=1000,
+        help="Patient-level bootstrap replicates of the ROC-AUC and PR-AUC computed at the end "
+        "of the run, 0 skips the metrics.",
+    )
+    base_arg_parser.add_argument(
+        "--alpha",
+        dest="alpha",
+        action="store",
+        type=float,
+        default=0.05,
+        help="The significance level of the bootstrap intervals, 0.05 gives a 95%% interval.",
     )
     base_arg_parser.add_argument(
         "--max_n_trial",

@@ -29,6 +29,7 @@ def assets_for(tokenizer, num_rows=30):
 class FakeCollatorTokenizer(FakeTokenizer):
     vocab_size = 400
     pad_value_token_id = 0
+    oov_token_id = -1  # no token of the fake vocabulary is out of vocabulary
 
     def __init__(self, seed=0):
         super().__init__(seed)

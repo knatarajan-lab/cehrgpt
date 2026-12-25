@@ -230,11 +230,43 @@ def nearest_known_value(value: int, known_values: Sequence[int]) -> int:
     return after if after - value < value - before else before
 
 
+def nearest_numeric_token(
+    token: str, known_numeric_tokens: Dict[str, List[int]], tolerance: int = 1
+) -> str:
+    """
+    The year or age token (year:2020, age:45) with the closest value of index_numeric_tokens.
+
+    A token with no value within `tolerance` of its own, and any other token, is returned as it is.
+    """
+    prefix, _, number = token.partition(":")
+    try:
+        nearest = nearest_known_value(int(number), known_numeric_tokens[prefix])
+    except (KeyError, ValueError):
+        return token
+    return f"{prefix}:{nearest}" if abs(nearest - int(number)) <= tolerance else token
+
+
 def truncate_history_keeping_demographics(
     concept_ids: List[str],
     max_tokens: int,
     known_numeric_tokens: Optional[Dict[str, List[int]]] = None,
 ) -> List[str]:
+    """
+    Keep the most recent part of a patient history that fits in `max_tokens`, starting on a [VS].
+
+    See truncate_history_keeping_demographics_with_indices, which also says where every kept
+    token comes from.
+    """
+    return truncate_history_keeping_demographics_with_indices(
+        concept_ids, max_tokens, known_numeric_tokens
+    )[0]
+
+
+def truncate_history_keeping_demographics_with_indices(
+    concept_ids: List[str],
+    max_tokens: int,
+    known_numeric_tokens: Optional[Dict[str, List[int]]] = None,
+) -> Tuple[List[str], List[int]]:
     """
     Keep the most recent part of a patient history that fits in `max_tokens`, starting on a [VS].
 
@@ -255,7 +287,9 @@ def truncate_history_keeping_demographics(
     :param concept_ids: The patient history as concept ids/tokens.
     :param max_tokens: The maximum number of history tokens, not counting the demographic header.
     :param known_numeric_tokens: The year/age values that exist in the vocabulary, if known.
-    :return: The history unchanged if it fits, otherwise the truncated history.
+    :return: The history unchanged if it fits, otherwise the truncated history, and for every
+        token of it the index of the token of `concept_ids` it comes from (the rebuilt header
+        comes from the original header), to carry per-token columns such as values along.
     """
     header = concept_ids[:DEMOGRAPHIC_PROMPT_SIZE]
     try:
@@ -271,7 +305,7 @@ def truncate_history_keeping_demographics(
 
     num_header_tokens = DEMOGRAPHIC_PROMPT_SIZE if has_header else 0
     if len(concept_ids) - num_header_tokens <= max_tokens:
-        return concept_ids
+        return concept_ids, list(range(len(concept_ids)))
 
     start_index = len(concept_ids) - max_tokens
     # Make sure the history starts on a visit start
@@ -280,8 +314,9 @@ def truncate_history_keeping_demographics(
             start_index += offset
             break
     recent_history = concept_ids[start_index:]
+    recent_indices = list(range(start_index, len(concept_ids)))
     if not has_header:
-        return recent_history
+        return recent_history, recent_indices
 
     dropped_days = sum(
         extract_time_interval_in_days(token)
@@ -293,7 +328,10 @@ def truncate_history_keeping_demographics(
     if known_numeric_tokens:
         new_year = nearest_known_value(new_year, known_numeric_tokens.get("year", []))
         new_age = nearest_known_value(new_age, known_numeric_tokens.get("age", []))
-    return [f"year:{new_year}", f"age:{new_age}", header[2], header[3]] + recent_history
+    return (
+        [f"year:{new_year}", f"age:{new_age}", header[2], header[3]] + recent_history,
+        list(range(DEMOGRAPHIC_PROMPT_SIZE)) + recent_indices,
+    )
 
 
 def multiple_of_10(n: int) -> int:
@@ -318,7 +356,7 @@ def collect_demographic_prompts_at_visits(patient_history: List[str]):
         start_year = int(start_year.split(":")[1])
         start_age = int(start_age.split(":")[1])
         valid_prompt = True
-    except IndexError | ValueError:
+    except (IndexError, ValueError):
         start_year = 1900
         start_age = 0
         valid_prompt = False
@@ -431,10 +469,13 @@ def get_cehrgpt_output_folder(args, cehrgpt_tokenizer) -> str:
         folder_name = (
             f"{folder_name}_repetition_penalty_{int(args.repetition_penalty * 10000)}"
         )
-    if args.num_beams > 1:
-        folder_name = f"{folder_name}_num_beams_{int(args.num_beams)}"
-    if args.num_beam_groups > 1:
-        folder_name = f"{folder_name}_num_beam_groups_{int(args.num_beam_groups)}"
+    # Beam search is an option of sequence generation only, time-to-event prediction has none
+    num_beams = getattr(args, "num_beams", 1)
+    num_beam_groups = getattr(args, "num_beam_groups", 1)
+    if num_beams > 1:
+        folder_name = f"{folder_name}_num_beams_{int(num_beams)}"
+    if num_beam_groups > 1:
+        folder_name = f"{folder_name}_num_beam_groups_{int(num_beam_groups)}"
     if args.epsilon_cutoff > 0.0:
         folder_name = (
             f"{folder_name}_epsilon_cutoff_{int(args.epsilon_cutoff * 100000)}"
