@@ -58,8 +58,6 @@ usage() {
     echo "                                 flash_attention_2 (optional; default: flash_attention_2 for"
     echo "                                 gpt2 when installed, sdpa for qwen2)"
     echo "  --observation_window=NUM       Observation window in days (optional, default: None)"
-    echo "  --cut_at_visit_end             Cut a cohort sequence at the last [VE] before the prediction time;"
-    echo "                                 only used with --tokenized_full_dataset_path (disabled by default)"
     echo "  --allow_missing_tokenized_persons  Skip cohort persons that are missing from the tokenized"
     echo "                                 dataset (with a warning) instead of failing; only used with"
     echo "                                 --tokenized_full_dataset_path (disabled by default)"
@@ -92,7 +90,6 @@ OBSERVATION_WINDOW=""
 TOKENIZER_PATH=""
 PREPROCESSING_BATCH_SIZE="1000"
 ALLOW_MISSING_TOKENIZED_PERSONS="false"
-CUT_AT_VISIT_END="false"
 
 # Parse command line arguments
 for arg in "$@"; do
@@ -183,9 +180,6 @@ for arg in "$@"; do
             ;;
         --dataloader_prefetch_factor=*)
             DATALOADER_PREFETCH_FACTOR="${arg#*=}"
-            ;;
-        --cut_at_visit_end)
-            CUT_AT_VISIT_END="true"
             ;;
         --allow_missing_tokenized_persons)
             ALLOW_MISSING_TOKENIZED_PERSONS="true"
@@ -422,7 +416,6 @@ log "  --refresh_processed_dataset=$REFRESH_PROCESSED_DATASET"
 log "  --is_data_in_meds=$IS_DATA_IN_MEDS"
 log "  --observation_window=$OBSERVATION_WINDOW"
 log "  --allow_missing_tokenized_persons=$ALLOW_MISSING_TOKENIZED_PERSONS"
-log "  --cut_at_visit_end=$CUT_AT_VISIT_END"
 
 # Find valid cohorts and write to a temp file
 TEMP_COHORT_LIST="$LOG_DIR/cohort_list_${TIMESTAMP}.txt"
@@ -586,10 +579,6 @@ while read -r cohort_name; do
         # Skip cohort persons that are missing from the tokenized dataset instead of failing
         if [ "$ALLOW_MISSING_TOKENIZED_PERSONS" = "true" ]; then
             FEATURE_CMD="$FEATURE_CMD --allow_missing_tokenized_persons"
-        fi
-
-        if [ "$CUT_AT_VISIT_END" = "true" ]; then
-            FEATURE_CMD="$FEATURE_CMD --cut_at_visit_end"
         fi
 
         # Add force_attn_implementation if provided
