@@ -112,6 +112,8 @@ def write_feature_info(
     num_features: int,
     combined: bool,
     global_is_last_hidden_state: bool,
+    global_size: Optional[int] = None,
+    motor_tasks: Optional[Sequence[str]] = None,
 ) -> dict:
     """
     Record how the feature vectors saved in features_dir are laid out.
@@ -120,15 +122,20 @@ def write_feature_info(
     so it has twice the hidden size: [global (the linear probe state) | local (the last token state)]. Without
     them it is the global features alone. A model without a MOTOR head has no linear probe state, and its
     "global" features are the last token state too (global_is_last_hidden_state), the same as the local ones.
+    When the global features are the embeddings for motor_tasks, global_size is their size.
     """
     parts = 2 if combined else 1
-    if num_features % parts:
-        raise ValueError(f"{num_features} features cannot be {parts} parts of the same size")
+    if global_size is None:
+        if num_features % parts:
+            raise ValueError(f"{num_features} features cannot be {parts} parts of the same size")
+        global_size = num_features // parts
     info = {
         "layout": [GLOBAL, LOCAL] if combined else [GLOBAL],
-        "hidden_size": num_features // parts,
+        "hidden_size": num_features - global_size if combined else global_size,
+        "global_size": global_size,
         "num_features": num_features,
         "global_is_last_hidden_state": bool(global_is_last_hidden_state),
+        "motor_tasks": list(motor_tasks or []),
     }
     features_dir = Path(features_dir)
     features_dir.mkdir(parents=True, exist_ok=True)
@@ -164,13 +171,15 @@ def resolve_feature_sets(
             f"feature_info.json describes {info['num_features']} features but the vectors have {num_features}"
         )
     hidden_size = info["hidden_size"] if info else hidden_size
-    if hidden_size and num_features not in (hidden_size, 2 * hidden_size):
+    # Files written before the global features could have another size do not have global_size
+    global_size = info.get("global_size", hidden_size) if info else hidden_size
+    if hidden_size and num_features not in (global_size, global_size + hidden_size):
         # a vector is the global features (the hidden size) or the global and the local features (twice)
         raise ValueError(
             f"The features are {num_features} wide, which is neither the hidden size {hidden_size} (global features "
             f"only) nor twice it (global and local features combined)"
         )
-    combined = bool(hidden_size) and num_features == 2 * hidden_size
+    combined = bool(hidden_size) and num_features == global_size + hidden_size
     if info and len(info["layout"]) == 2 and not combined:
         raise ValueError(f"The features are {num_features} wide, not twice the hidden size {hidden_size}")
     # The vectors as saved are the global features alone when they are known not to be combined; when nothing says
@@ -178,8 +187,8 @@ def resolve_feature_sets(
     only_global = bool(info and len(info["layout"]) == 1) or bool(hidden_size and not combined)
     available: Dict[str, Optional[slice]] = {GLOBAL if only_global else CONCATENATED: None}
     if combined:
-        available[GLOBAL] = slice(0, hidden_size)
-        available[LOCAL] = slice(hidden_size, num_features)
+        available[GLOBAL] = slice(0, global_size)
+        available[LOCAL] = slice(global_size, num_features)
 
     if not requested or list(requested) == ["all"]:
         chosen = list(available)

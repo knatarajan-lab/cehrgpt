@@ -32,6 +32,11 @@ usage() {
     echo "  --disable_sample_packing       Disable sample packing (enabled by default)"
     echo "  --disable_combine_global_local Disable combining global and local features (enabled by default)."
     echo "                                 The extracted features are then the global features alone"
+    echo "  --motor_task_features=LIST     Cohorts whose global features are the embeddings of the patient for MOTOR"
+    echo "                                 tasks instead of the linear probe state, comma separated, with the"
+    echo "                                 concept ids of a cohort joined by +, e.g. htn:320128,readmission:9201+262"
+    echo "                                 (needs a model with motor_task_embedding; use another --model_name)."
+    echo "                                 A cohort without an existing MOTOR task keeps the linear probe state"
     echo "  --feature_sets=LIST            The features to train a logistic regression on, comma separated:"
     echo "                                 concatenated (the extracted features, global then local), global (the"
     echo "                                 linear probe state) and local (the last token state), or all (default)."
@@ -81,6 +86,7 @@ TORCH_TYPE="bfloat16"
 DISABLE_SAMPLE_PACKING="false"
 DISABLE_COMBINE_GLOBAL_LOCAL="false"
 FEATURE_SETS=""
+MOTOR_TASK_FEATURES=""
 LOCAL_BLOCK_SCALES="0,0.25,0.5,1"
 SKIP_FEATURE_EXTRACTION="false"
 ADD_RANDOM_TOKEN="false"
@@ -150,6 +156,9 @@ for arg in "$@"; do
             ;;
         --disable_combine_global_local)
             DISABLE_COMBINE_GLOBAL_LOCAL="true"
+            ;;
+        --motor_task_features=*)
+            MOTOR_TASK_FEATURES="${arg#*=}"
             ;;
         --feature_sets=*)
             FEATURE_SETS="${arg#*=}"
@@ -413,6 +422,7 @@ log "  --torch_type=$TORCH_TYPE"
 log "  --report_to=$REPORT_TO"
 log "  --disable_sample_packing=$DISABLE_SAMPLE_PACKING"
 log "  --disable_combine_global_local=$DISABLE_COMBINE_GLOBAL_LOCAL"
+log "  --motor_task_features=$MOTOR_TASK_FEATURES"
 log "  --feature_sets=${FEATURE_SETS:-all}"
 log "  --local_block_scales=$LOCAL_BLOCK_SCALES"
 log "  --add_random_token=$ADD_RANDOM_TOKEN"
@@ -465,6 +475,13 @@ if [ ! -s "$TEMP_COHORT_LIST" ]; then
     rm -f "$TEMP_COHORT_LIST"
     exit 1
 fi
+
+for entry in $(echo "$MOTOR_TASK_FEATURES" | tr ',' ' '); do
+    if ! grep -qx "${entry%%:*}" "$TEMP_COHORT_LIST"; then
+        log "ERROR: --motor_task_features names ${entry%%:*}, which is not a cohort"
+        exit 1
+    fi
+done
 
 # Display all cohorts that will be processed
 cohort_count=$(wc -l < "$TEMP_COHORT_LIST")
@@ -535,6 +552,12 @@ while read -r cohort_name; do
             FEATURE_CMD="$FEATURE_CMD --combine_global_local_features false"
         else
             FEATURE_CMD="$FEATURE_CMD --combine_global_local_features true"
+        fi
+
+        motor_tasks=$(echo "$MOTOR_TASK_FEATURES" | tr ',' '\n' | grep "^$cohort_name:" | cut -d: -f2 | tr '+' ' ')
+        if [ -n "$motor_tasks" ]; then
+            log "MOTOR tasks asked for the global features of $cohort_name: $motor_tasks"
+            FEATURE_CMD="$FEATURE_CMD --motor_task_features $motor_tasks"
         fi
 
         if [ "$ADD_RANDOM_TOKEN" = "true" ]; then

@@ -72,6 +72,21 @@ def get_torch_dtype(torch_dtype: Optional[str] = None) -> Union[torch.dtype, str
     return torch.float32
 
 
+def existing_motor_tasks(config, tokenizer: CehrGptTokenizer, concepts: List[str]) -> List[str]:
+    """The concepts that are tasks of the MOTOR head."""
+    if not (config.include_motor_time_to_event and config.motor_task_embedding):
+        raise ValueError("motor_task_features needs a model trained with motor_task_embedding")
+    tokenizer.set_motor_ancestor_tasks(config.motor_ancestor_tasks)
+    missing = [c for c in concepts if not tokenizer.is_motor_time_to_event_code(c)]
+    if missing:
+        LOG.warning(
+            "Not MOTOR tasks: %s. Using %s",
+            missing,
+            "the other tasks" if len(missing) < len(concepts) else "the general patient features",
+        )
+    return [c for c in concepts if c not in missing]
+
+
 def _ensure_1d(arr: np.ndarray) -> np.ndarray:
     """Promote a 0-d numpy array to 1-d; leave higher-rank arrays unchanged."""
     return np.asarray([arr]) if arr.ndim == 0 else arr
@@ -435,6 +450,12 @@ def main():
         .eval()
         .to(device)
     )
+    motor_concepts = []
+    if cehrgpt_args.motor_task_features:
+        motor_concepts = existing_motor_tasks(
+            cehrgpt_model.config, cehrgpt_tokenizer, cehrgpt_args.motor_task_features
+        )
+    motor_tasks = [cehrgpt_tokenizer.get_motor_token_id(c) for c in motor_concepts]
 
     for additional_token in [LINEAR_PROB_TOKEN, RANDOM_TOKEN]:
         if additional_token not in cehrgpt_tokenizer.get_vocab():
@@ -554,6 +575,7 @@ def main():
     # What the training needs to know to take the global or the local features out of the vectors
     num_features = None
     global_is_last_hidden_state = False
+    global_size = None
 
     for split, data_loader in data_loaders:
         feature_output_folder = (
@@ -606,20 +628,23 @@ def main():
                 linear_prob_hs = cehrgpt_output.linear_prob_hidden_states
                 if linear_prob_hs is None:
                     linear_prob_hs = cehrgpt_output.hidden_states[-1]
-                    global_is_last_hidden_state = True
+                    global_is_last_hidden_state = not motor_tasks
 
                 if cehrgpt_args.sample_packing:
-                    features = (
-                        extract_features_from_packed_sequence(
-                            linear_prob_hs,
-                            batch["attention_mask"],
-                        )
-                        .cpu()
-                        .float()
-                        .detach()
-                        .numpy()
-                        .squeeze(axis=0)
-                    )
+                    global_features = extract_features_from_packed_sequence(
+                        linear_prob_hs,
+                        batch["attention_mask"],
+                    ).squeeze(0)
+                else:
+                    global_features = linear_prob_hs[..., -1, :]
+                if motor_tasks:
+                    global_features = cehrgpt_model.motor_tte.embed(
+                        global_features, motor_tasks
+                    ).flatten(1)
+                    global_size = int(global_features.shape[-1])
+                features = global_features.cpu().float().detach().numpy()
+
+                if cehrgpt_args.sample_packing:
                     if cehrgpt_args.combine_global_local_features:
                         last_features = (
                             extract_features_from_packed_sequence(
@@ -634,13 +659,6 @@ def main():
                         )
                         features = np.concatenate([features, last_features], axis=-1)
                 else:
-                    features = (
-                        linear_prob_hs[..., -1, :]
-                        .cpu()
-                        .float()
-                        .detach()
-                        .numpy()
-                    )
                     if cehrgpt_args.combine_global_local_features:
                         last_features = (
                             cehrgpt_output.hidden_states[-1][..., -1, :]
@@ -680,6 +698,8 @@ def main():
             num_features,
             combined=bool(cehrgpt_args.combine_global_local_features),
             global_is_last_hidden_state=global_is_last_hidden_state,
+            global_size=global_size,
+            motor_tasks=motor_concepts,
         )
         LOG.info("The layout of the features: %s", info)
 

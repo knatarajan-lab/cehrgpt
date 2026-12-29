@@ -485,6 +485,14 @@ class CehrGPTArguments:
             "(train_with_cehrgpt_features --feature_sets). Without it only the global features are saved"
         },
     )
+    motor_task_features: Optional[List[str]] = dataclasses.field(
+        default=None,
+        metadata={
+            "help": "Feature extraction: save the embeddings of the patient for these MOTOR tasks (concept ids), side "
+            "by side, as the global features instead of the linear prob state, which is kept when none of them is a "
+            "MOTOR task. Needs a model with motor_task_embedding"
+        },
+    )
     explain_target: Literal["global", "local"] = dataclasses.field(
         default="global",
         metadata={

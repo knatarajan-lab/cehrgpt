@@ -58,6 +58,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -69,6 +70,7 @@ import torch
 from cehrgpt.models.config import CEHRGPTConfig
 from cehrgpt.models.hf_cehrgpt import MotorTaskHead, build_motor_head
 from cehrgpt.tokenization.tokenization_cehrgpt import CehrGptTokenizer
+from cehrgpt.tools.linear_prob.feature_io import read_feature_info
 
 LOG = logging.getLogger(__name__)
 HEAD_PREFIX = "motor_tte."
@@ -685,6 +687,9 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
     outcome_window = parse_window(args.outcome_window) if args.outcome_window else windows[0]
     if outcome and outcome_window not in windows:
         windows.append(outcome_window)
+    info = read_feature_info(Path(args.features_folder).parent.parent)
+    if info and info.get("motor_tasks"):
+        raise ValueError("These features are embeddings for MOTOR tasks; extract them without motor_task_features")
     tasks = resolve_tasks(tokenizer, names, concepts)
     task_indices = [index for index, _, _ in tasks]
     outcome_columns = [concepts.index(c) for c in outcome]

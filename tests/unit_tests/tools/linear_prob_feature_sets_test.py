@@ -114,6 +114,14 @@ class ResolveFeatureSetsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "describes"):
             resolve_feature_sets(None, 5, COMBINED)
 
+    def test_global_features_of_another_size(self):
+        with tempfile.TemporaryDirectory() as folder:
+            info = write_feature_info(
+                Path(folder), 10 + HIDDEN, combined=True, global_is_last_hidden_state=False, global_size=10
+            )
+        columns = resolve_feature_sets(["global", "local"], 10 + HIDDEN, info)
+        self.assertEqual(columns, {"global": slice(0, 10), "local": slice(10, 10 + HIDDEN)})
+
     def test_the_info_file_round_trips(self):
         with tempfile.TemporaryDirectory() as folder:
             self.assertIsNone(read_feature_info(Path(folder)))
