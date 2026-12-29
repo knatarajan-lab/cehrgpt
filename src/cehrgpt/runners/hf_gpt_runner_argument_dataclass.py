@@ -377,6 +377,27 @@ class CehrGPTArguments:
             "linear_prob_n_layer is then unused."
         },
     )
+    motor_task_embedding: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "Combine the patient state with the embedding of each MOTOR task before the time "
+            "pieces, instead of projecting it to all tasks at once. The task embeddings start from the "
+            "task weights of a loaded MOTOR head."
+        },
+    )
+    motor_task_embedding_size: Optional[int] = dataclasses.field(
+        default=768,
+        metadata={
+            "help": "With motor_task_embedding, the size of the embedding of a patient for a task."
+        },
+    )
+    motor_num_sampled_tasks: Optional[int] = dataclasses.field(
+        default=256,
+        metadata={
+            "help": "With motor_task_embedding, the number of random MOTOR tasks in the loss of each "
+            "training batch. The evaluation uses all tasks, this many at a time."
+        },
+    )
     vocab_dir: Optional[str] = dataclasses.field(
         default=None,
         metadata={"help": "The directory where the concept data is stored."},

@@ -67,7 +67,7 @@ import pyarrow.parquet as pq
 import torch
 
 from cehrgpt.models.config import CEHRGPTConfig
-from cehrgpt.models.hf_cehrgpt import MotorTaskHead
+from cehrgpt.models.hf_cehrgpt import MotorTaskHead, build_motor_head
 from cehrgpt.tokenization.tokenization_cehrgpt import CehrGptTokenizer
 
 LOG = logging.getLogger(__name__)
@@ -133,11 +133,7 @@ def load_motor_head(model_path: str) -> Tuple[MotorTaskHead, CEHRGPTConfig, List
         raise ValueError(
             f"config.motor_time_bins has {len(bins)} edges for {config.motor_num_time_pieces} time pieces"
         )
-    head = MotorTaskHead(
-        input_dim=config.n_embd,
-        motor_tte_vocab_size=config.motor_tte_vocab_size,
-        motor_num_time_pieces=config.motor_num_time_pieces,
-    )
+    head = build_motor_head(config)
     head.load_state_dict(load_head_state(model_path))
     return head.eval(), config, bins
 
@@ -210,15 +206,8 @@ class MotorPredictor:
     @torch.no_grad()
     def log2_hazards(self, features: torch.Tensor, task_indices: Sequence[int]) -> torch.Tensor:
         """The head's output for the chosen tasks only, (rows, pieces, len(task_indices))."""
-        head = self.head
-        rows = features.shape[0]
-        x = head.final_layer(features).reshape(rows, head.motor_num_time_pieces, head.input_dim)
-        x = head.norm(x)
         index = torch.as_tensor(list(task_indices), dtype=torch.long, device=self.device)
-        weight = head.task_layer.weight[index]  # (tasks, dim)
-        bias = head.task_layer.bias[index]
-        time_bias = head.task_time_bias[:, :, index]  # (1, pieces, tasks)
-        return x @ weight.T + bias + time_bias
+        return self.head(features, index)
 
     @torch.no_grad()
     def probabilities(
