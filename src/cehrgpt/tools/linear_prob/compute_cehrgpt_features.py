@@ -80,7 +80,7 @@ def existing_motor_tasks(config, tokenizer: CehrGptTokenizer, concepts: List[str
     missing = [c for c in concepts if not tokenizer.is_motor_time_to_event_code(c)]
     if missing:
         LOG.warning(
-            "Not MOTOR tasks: %s. Using %s",
+            "Not in the MOTOR task list the model was pretrained on: %s. Using %s",
             missing,
             "the other tasks" if len(missing) < len(concepts) else "the general patient features",
         )
