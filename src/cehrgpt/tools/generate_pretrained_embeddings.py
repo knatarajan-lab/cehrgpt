@@ -74,7 +74,7 @@ def main(args):
         os.path.join(args.output_folder_path, PRETRAINED_EMBEDDING_EMBEDDER_FILE_NAME),
         "w",
     ) as file:
-        json.dump(encoder.describe(len(all_embeddings[0])), file)
+        json.dump(encoder.describe(), file)
 
 
 def create_arg_parser():
