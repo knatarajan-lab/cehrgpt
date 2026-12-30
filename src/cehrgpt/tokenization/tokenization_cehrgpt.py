@@ -695,8 +695,9 @@ class CehrGptTokenizer(PreTrainedTokenizer):
         return self._value_tokenizer.get_vocab()
 
     def encode(self, concept_ids, **kwargs) -> Sequence[int]:
-        encoded = self._tokenizer.encode(concept_ids, is_pretokenized=True)
-        return encoded.ids
+        # Not _tokenizer.encode: it finds an added token inside another one ("1" in "age:1") and splits it
+        ids = [self._tokenizer.token_to_id(concept_id) for concept_id in concept_ids]
+        return [self._oov_token_id if i is None else i for i in ids]
 
     def decode(
             self, concept_token_ids: List[int], skip_special_tokens: bool = True, **kwargs
@@ -1092,6 +1093,8 @@ class CehrGptTokenizer(PreTrainedTokenizer):
         new_tokens = set(new_tokenizer.get_vocab().keys()) - set(
             cehrgpt_tokenizer_copy.get_vocab().keys()
         )
+        # OMOP keeps the ids under 200 for its own domains, not clinical codes; EHRSHOT has 1 ("Domain") as a visit type
+        new_tokens = {t for t in new_tokens if not t.isnumeric() or int(t) >= 200}
         new_value_tokens = set(new_tokenizer.get_value_vocab().keys()) - set(
             cehrgpt_tokenizer_copy.get_value_vocab().keys()
         )
