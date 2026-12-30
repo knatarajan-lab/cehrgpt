@@ -12,8 +12,8 @@ for the held-out concept:
   top10_overlap   share of the 10 nearest by name that are among the 10 nearest in the learned embeddings
 
 With concept_synonym/ in the OHDSI folder (or --synonym_path), a synonym test is added: one other English name of
-each concept is embedded, and it is scored on whether the concept it belongs to is the nearest of all concept names (synonym@1),
-among the 10 nearest (synonym@10), and on the cosine of the two names (synonym_cos).
+each concept is embedded, and it is scored on whether the concept it belongs to is the nearest of all concept names
+(synonym@1), among the 10 nearest (synonym@10), and on the cosine of the two names (synonym_cos).
 
 "random" (a random visible concept) and "learned" (the nearest in the learned embeddings, the best any encoder
 can do on the learned scores) are printed as the floor and the ceiling.
