@@ -399,18 +399,6 @@ def _load_parquet_dataset(
 
     # Split by explicit patient ID lists
     if cehrgpt_args.patient_splits_path:
-        train_patient_ids, val_patient_ids, test_patient_ids = load_patient_splits(
-            cehrgpt_args.patient_splits_path
-        )
-        if not val_patient_ids:
-            np.random.seed(seed=training_args.seed)
-            np.random.shuffle(train_patient_ids)
-            train_end = int(
-                len(train_patient_ids) * (1 - data_args.validation_split_percentage)
-            )
-            train_patient_ids = train_patient_ids[:train_end]
-            val_patient_ids = train_patient_ids[train_end:]
-
         # Take the union of data_folder and test_data_folder so all splits can be
         # filtered uniformly from one combined dataset.
         if data_args.test_data_folder:
@@ -420,6 +408,18 @@ def _load_parquet_dataset(
                 exclude_columns=exclude_columns,
             )
             dataset = datasets.concatenate_datasets([dataset, test_dataset])
+
+        train_patient_ids, val_patient_ids, test_patient_ids = load_patient_splits(
+            cehrgpt_args.patient_splits_path, dataset.unique("person_id")
+        )
+        if not val_patient_ids:
+            np.random.seed(seed=training_args.seed)
+            np.random.shuffle(train_patient_ids)
+            train_end = int(
+                len(train_patient_ids) * (1 - data_args.validation_split_percentage)
+            )
+            train_patient_ids = train_patient_ids[:train_end]
+            val_patient_ids = train_patient_ids[train_end:]
 
         train_set = filter_by_patient_ids(
             dataset=dataset, patient_ids=train_patient_ids, data_args=data_args
@@ -796,6 +796,9 @@ def main():
                 cehrgpt_tokenizer.pretrained_token_ids,
                 cehrgpt_tokenizer.pretrained_embeddings,
             )
+
+    if model.config.include_values and model.config.value_vocab_size < cehrgpt_tokenizer.value_vocab_size:
+        model.resize_value_embeddings(cehrgpt_tokenizer.value_vocab_size)
 
     # Detecting last checkpoint.
     last_checkpoint = get_last_hf_checkpoint(training_args)
