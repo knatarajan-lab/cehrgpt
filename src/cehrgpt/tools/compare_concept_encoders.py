@@ -22,7 +22,7 @@ Only summary numbers and concept names are printed and saved: no patient data is
 
     python -m cehrgpt.tools.compare_concept_encoders --tokenizer_path TOKENIZER --model_path MODEL \
         --vocab_path OHDSI_DIR \
-        --output_file results_concept_encoders.json [--synonym_path CONCEPT_SYNONYM.csv]
+        --output_file results_concept_encoders.json [--synonym_path CONCEPT_SYNONYM]
 """
 
 import argparse
@@ -47,11 +47,12 @@ METRICS = ["relative@1", "same_domain@1", "learned_cos", "learned_rank", "top10_
 def read_synonyms(path: str, ids, names):
     """One English synonym per concept that differs from its name: the rows of the concepts and the synonyms."""
     path = os.path.expanduser(path)
-    if os.path.isdir(path) or path.endswith(".parquet"):
-        table = pl.scan_parquet(glob.glob(os.path.join(path, "*.parquet")) if os.path.isdir(path) else path)
-    else:
+    if path.lower().endswith((".csv", ".csv.gz", ".tsv")):
         # the file of Athena is tab separated and not quoted
         table = pl.scan_csv(path, separator="\t", quote_char=None, infer_schema_length=0)
+    else:
+        # one parquet file, or a folder of them
+        table = pl.scan_parquet(glob.glob(os.path.join(path, "*.parquet")) if os.path.isdir(path) else path)
     table = (
         table.select(
             pl.col("concept_id").cast(pl.Int64),
@@ -242,7 +243,7 @@ if __name__ == "__main__":
     parser.add_argument("--vocab_path", required=True, help="OHDSI folder with concept/ and concept_ancestor/ as parquet")
     parser.add_argument("--encoders", nargs="+", default=DEFAULT_ENCODERS, help="Encoders of the Hugging Face hub")
     parser.add_argument("--trust_remote_code", action="store_true", help="Needed by encoders that ship their own code")
-    parser.add_argument("--synonym_path", default=None, help="concept_synonym: a parquet folder or the CSV of Athena")
+    parser.add_argument("--synonym_path", default=None, help="concept_synonym: a parquet file, a folder of parquet files, or the CSV of Athena")
     parser.add_argument("--holdout_fraction", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch_size", type=int, default=256)
