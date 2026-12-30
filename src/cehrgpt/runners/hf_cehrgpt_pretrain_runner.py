@@ -291,6 +291,7 @@ def load_and_create_model(
             entropy_penalty=cehrgpt_args.entropy_penalty,
             entropy_penalty_alpha=cehrgpt_args.entropy_penalty_alpha,
             n_pretrained_embeddings_layers=cehrgpt_args.n_pretrained_embeddings_layers,
+            tie_pretrained_embeddings=cehrgpt_args.tie_pretrained_embeddings,
             use_pretrained_embeddings=len(pretrained_token_ids) > 0,
             pretrained_embedding_dim=pretrained_embedding_dim,
             apply_rotary=cehrgpt_args.apply_rotary,

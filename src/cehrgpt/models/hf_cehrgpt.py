@@ -499,7 +499,10 @@ class CEHRGPTPreTrainedModel(PreTrainedModel):
 
     def tie_weights(self):
         # We only want to tie weights when we DO NOT use use_pretrained_embeddings
-        if not getattr(self.config, "use_pretrained_embeddings", False):
+        if (
+            not getattr(self.config, "use_pretrained_embeddings", False)
+            or self.config.tie_pretrained_embeddings
+        ):
             super().tie_weights()
             # We want to tie the weights for value tokens regardless of the value of use_pretrained_embeddings
             if getattr(self.config, "tie_word_embeddings", True):
@@ -986,6 +989,15 @@ class CEHRGPT2Model(CEHRGPTPreTrainedModel):
                 self.wte(input_ids),
             )
         return self.wte(input_ids)
+
+    def output_embeddings(self) -> torch.Tensor:
+        """The input embedding of every token: wte, with the projected pretrained embedding where a token has one."""
+        token_ids = torch.tensor(
+            self.config.pretrained_token_ids, device=self.wte.weight.device
+        )
+        embeddings = self.wte.weight.clone()
+        embeddings[token_ids] = self.pretrained_wte(token_ids).to(embeddings.dtype)
+        return embeddings
 
     def get_input_embeddings(self):
         return self.wte
@@ -2072,7 +2084,11 @@ class CEHRGPT2LMHeadModel(CEHRGPTPreTrainedModel):
         else:
             logits_hidden_states = hidden_states
 
-        lm_logits = self.lm_head(logits_hidden_states)
+        if self.config.tie_pretrained_embeddings:
+            # lm_head is tied to wte, which lacks the pretrained embeddings
+            lm_logits = f.linear(logits_hidden_states, self.cehrgpt.output_embeddings())
+        else:
+            lm_logits = self.lm_head(logits_hidden_states)
 
         linear_prob_hidden_states = None
         # We don't process this during the generation phase, indicated by
