@@ -793,6 +793,8 @@ class CEHRGPT2Model(CEHRGPTPreTrainedModel):
             self.initialize_pretrained_embeddings()
         else:
             self.pretrained_wte = None
+        # output_embeddings() outside training, kept so that a generation builds it once
+        self.register_buffer("_output_embeddings", None, persistent=False)
 
         self.wte = nn.Embedding(config.vocab_size, self.embed_dim)
         if self.include_values:
@@ -992,12 +994,22 @@ class CEHRGPT2Model(CEHRGPTPreTrainedModel):
 
     def output_embeddings(self) -> torch.Tensor:
         """The input embedding of every token: wte, with the projected pretrained embedding where a token has one."""
-        token_ids = torch.tensor(
-            self.config.pretrained_token_ids, device=self.wte.weight.device
-        )
-        embeddings = self.wte.weight.clone()
-        embeddings[token_ids] = self.pretrained_wte(token_ids).to(embeddings.dtype)
+        if not self.training and self._output_embeddings is not None:
+            return self._output_embeddings
+        with torch.set_grad_enabled(self.training and torch.is_grad_enabled()):
+            token_ids = torch.tensor(
+                self.config.pretrained_token_ids, device=self.wte.weight.device
+            )
+            embeddings = self.wte.weight.clone()
+            embeddings[token_ids] = self.pretrained_wte(token_ids).to(embeddings.dtype)
+        if not self.training:
+            self._output_embeddings = embeddings
         return embeddings
+
+    def train(self, mode: bool = True):
+        # the weights may have changed since the output embeddings were kept
+        self._output_embeddings = None
+        return super().train(mode)
 
     def get_input_embeddings(self):
         return self.wte
