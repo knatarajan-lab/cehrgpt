@@ -20,7 +20,7 @@ can do on the learned scores) are printed as the floor and the ceiling.
 
 Only summary numbers and concept names are printed and saved: no patient data is read.
 
-    python -m cehrgpt.tools.compare_concept_encoders --tokenizer_path TOKENIZER --model_path MODEL \
+    python -m cehrgpt.analysis.compare_concept_encoders --tokenizer_path TOKENIZER --model_path MODEL \
         --vocab_path OHDSI_DIR \
         --output_file results_concept_encoders.json [--synonym_path CONCEPT_SYNONYM]
 """
