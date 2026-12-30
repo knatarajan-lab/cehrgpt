@@ -675,6 +675,11 @@ def main():
             "(it was prepared without one); test_data_folder is ignored."
         )
 
+    # e.g. to make the pretrained embeddings of the new tokenizer before a model is created with them
+    if cehrgpt_args.tokenize_only:
+        LOG.info("tokenize_only: the tokenizer and the tokenized dataset are saved, stop here")
+        return
+
     def filter_func(examples):
         if cehrgpt_args.drop_long_sequences:
             return [

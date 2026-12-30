@@ -179,6 +179,12 @@ class CehrGPTArguments:
             "help": "A flag to indicate whether we want to expand the tokenizer for fine-tuning."
         },
     )
+    tokenize_only: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "Pretraining stops once the tokenizer and the tokenized dataset are saved: no model is created."
+        },
+    )
     random_init_backbone: Optional[bool] = dataclasses.field(
         default=False,
         metadata={
