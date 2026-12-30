@@ -37,7 +37,7 @@ from cehrgpt.data.hf_cehrgpt_dataset_mapping import MedToCehrGPTDatasetMapping
 from cehrgpt.data.meds_dataset import create_meds_dataset
 from cehrgpt.models.config import CEHRGPTConfig
 from cehrgpt.models.hf_cehrgpt import CEHRGPT2LMHeadModel
-from cehrgpt.models.pretrained_embeddings import PretrainedEmbeddings
+from cehrgpt.models.pretrained_embeddings import PretrainedEmbeddings, read_embedder
 from cehrgpt.models.tokenization_hf_cehrgpt import CehrGptTokenizer
 from cehrgpt.omop.ontology import Ontology
 from cehrgpt.runners.data_utils import get_torch_dtype, load_patient_splits, filter_by_patient_ids
@@ -348,6 +348,10 @@ def load_and_create_model(
     if pretrained_token_ids:
         model.cehrgpt.update_pretrained_embeddings(
             pretrained_token_ids, pretrained_embeddings
+        )
+        # which encoder made the vectors, when their folder says so
+        model.config.pretrained_embedder = read_embedder(
+            cehrgpt_args.pretrained_embedding_path
         )
 
     LOG.info("Model vocab_size: %s", model.config.vocab_size)
