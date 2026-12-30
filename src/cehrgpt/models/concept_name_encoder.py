@@ -3,55 +3,49 @@
 from typing import Dict, List
 
 import torch
+from sentence_transformers import SentenceTransformer, models, util
+
+# How to pool an encoder that does not ship a sentence-transformers pipeline; the others are pooled by their own.
+POOLING_WITHOUT_PIPELINE = {"sapbert": "cls"}
+# The prompt of an encoder for comparing two texts of the same kind, where it has one
+SIMILARITY_PROMPTS = ("STS", "s2s_query")
 
 
 class ConceptNameEncoder:
-    """Unit vectors of concept names: [CLS] for SapBERT and BGE, the last token for Qwen3 Embedding, else the token mean."""
+    """Unit vectors of concept names, made by the sentence-transformers pipeline of the encoder."""
 
     def __init__(self, model_name: str, device=None, trust_remote_code: bool = False):
         self.model_name = model_name
-        self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        name = model_name.lower()
-        if "embeddinggemma" in name:
-            # its vector is made by layers after the pooling, which only sentence-transformers loads
-            from sentence_transformers import SentenceTransformer
+        if util.is_sentence_transformer_model(model_name):
+            self.model = SentenceTransformer(model_name, device=device, trust_remote_code=trust_remote_code)
+        else:
+            pooling = next((p for key, p in POOLING_WITHOUT_PIPELINE.items() if key in model_name.lower()), "mean")
+            transformer = models.Transformer(model_name)
+            self.model = SentenceTransformer(
+                modules=[transformer, models.Pooling(transformer.get_word_embedding_dimension(), pooling)],
+                device=device,
+            )
+        self.prompt = next((name for name in SIMILARITY_PROMPTS if name in self.model.prompts), None)
 
-            self.pooling = "sentence_transformers"
-            self.model = SentenceTransformer(model_name, device=str(self.device))
-            self.prompt = "STS" if "STS" in self.model.prompts else None
-            return
-        from transformers import AutoModel, AutoTokenizer
-
-        self.pooling = "cls" if "sapbert" in name or "/bge-" in name else "last_token" if "qwen3-embedding" in name else "mean"
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=trust_remote_code)
-        self.model = AutoModel.from_pretrained(model_name, trust_remote_code=trust_remote_code).eval().to(self.device)
-
-    def describe(self, dim: int) -> Dict:
+    def describe(self) -> Dict:
         """What made the vectors, to keep with them and with a model that is trained on them."""
-        return {"model_name": self.model_name, "pooling": self.pooling, "dim": dim}
+        return {
+            "model_name": self.model_name,
+            # the steps of the pipeline with their settings, the pooling among them
+            "modules": [repr(module) for module in self.model],
+            "prompt": self.model.prompts.get(self.prompt),
+            "dim": self.model.get_sentence_embedding_dimension(),
+        }
 
-    @torch.no_grad()
     def embed(self, names: List[str], batch_size: int = 64) -> torch.Tensor:
-        if self.pooling == "sentence_transformers":
-            return self.model.encode(
-                names, batch_size=batch_size, prompt_name=self.prompt, normalize_embeddings=True, convert_to_tensor=True
-            ).float().cpu()
-        vectors = []
-        for first in range(0, len(names), batch_size):
-            batch = self.tokenizer(
-                names[first : first + batch_size], return_tensors="pt", padding=True, truncation=True, max_length=512
-            ).to(self.device)
-            hidden = self.model(**batch).last_hidden_state
-            mask = batch["attention_mask"]
-            if self.pooling == "cls":
-                pooled = hidden[:, 0]
-            elif self.pooling == "last_token":
-                # the last token of the name, wherever the padding is
-                last = -1 if self.tokenizer.padding_side == "left" else mask.sum(1) - 1
-                pooled = hidden[torch.arange(len(hidden)), last]
-            else:
-                # padding is left out of the mean, so a vector does not depend on the other names of its batch
-                weights = mask.unsqueeze(-1).to(hidden.dtype)
-                pooled = (hidden * weights).sum(1) / weights.sum(1)
-            vectors.append(torch.nn.functional.normalize(pooled.float(), dim=1).cpu())
-        return torch.cat(vectors)
+        return (
+            self.model.encode(
+                names,
+                batch_size=batch_size,
+                prompt_name=self.prompt,
+                normalize_embeddings=True,
+                convert_to_tensor=True,
+            )
+            .float()
+            .cpu()
+        )
