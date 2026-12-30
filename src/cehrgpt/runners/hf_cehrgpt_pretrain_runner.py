@@ -1,5 +1,6 @@
 import hashlib
 import os
+import shutil
 from functools import partial
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
@@ -37,7 +38,11 @@ from cehrgpt.data.hf_cehrgpt_dataset_mapping import MedToCehrGPTDatasetMapping
 from cehrgpt.data.meds_dataset import create_meds_dataset
 from cehrgpt.models.config import CEHRGPTConfig
 from cehrgpt.models.hf_cehrgpt import CEHRGPT2LMHeadModel
-from cehrgpt.models.pretrained_embeddings import PretrainedEmbeddings, read_embedder
+from cehrgpt.models.pretrained_embeddings import (
+    PRETRAINED_EMBEDDING_EMBEDDER_FILE_NAME,
+    PretrainedEmbeddings,
+    read_embedder,
+)
 from cehrgpt.models.tokenization_hf_cehrgpt import CehrGptTokenizer
 from cehrgpt.omop.ontology import Ontology
 from cehrgpt.runners.data_utils import get_torch_dtype, load_patient_splits, filter_by_patient_ids
@@ -619,7 +624,12 @@ def main():
                         cehrgpt_tokenizer=cehrgpt_tokenizer,
                         dataset=dataset["train"],
                         data_args=data_args,
-                        concept_name_mapping={},
+                        # the names of the new tokens, to embed them
+                        concept_name_mapping=(
+                            load_concept_names_and_ontology(data_args, cehrgpt_args, dataset)[0]
+                            if cehrgpt_args.concept_name_encoder
+                            else {}
+                        ),
                         apply_entropy_filter=cehrgpt_args.apply_entropy_filter,
                         min_patient_count=cehrgpt_args.min_patient_count,
                     )
@@ -714,6 +724,25 @@ def main():
 
     if cehrgpt_args.include_motor_time_to_event:
         cehrgpt_tokenizer.set_motor_ancestor_tasks(cehrgpt_args.motor_ancestor_tasks)
+
+    if cehrgpt_args.concept_name_encoder:
+        embedding_path = os.path.expanduser(cehrgpt_args.pretrained_embedding_path)
+        if is_main_process(training_args.local_rank):
+            # imported here: only this step needs sentence-transformers
+            from cehrgpt.models.concept_name_encoder import embed_concept_names
+
+            embed_concept_names(
+                cehrgpt_tokenizer.concept_name_mapping,
+                cehrgpt_args.concept_name_encoder,
+                embedding_path,
+            )
+            shutil.copy(
+                os.path.join(embedding_path, PRETRAINED_EMBEDDING_EMBEDDER_FILE_NAME),
+                tokenizer_name_or_path,
+            )
+        if dist.is_available() and dist.is_initialized():
+            dist.barrier()
+        cehrgpt_tokenizer.concept_name_encoder = read_embedder(embedding_path)
 
     model = load_and_create_model(model_args, cehrgpt_args, cehrgpt_tokenizer)
 

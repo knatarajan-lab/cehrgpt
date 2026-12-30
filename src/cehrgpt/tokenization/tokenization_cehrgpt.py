@@ -29,7 +29,11 @@ from cehrgpt.gpt_utils import (
     is_clinical_event,
     is_inpatient_att_token,
 )
-from cehrgpt.models.pretrained_embeddings import PretrainedEmbeddings
+from cehrgpt.models.pretrained_embeddings import (
+    PRETRAINED_EMBEDDING_EMBEDDER_FILE_NAME,
+    PretrainedEmbeddings,
+    read_embedder,
+)
 from cehrgpt.tokenization.special_tokens import (
     END_TOKEN,
     LINEAR_PROB_TOKEN,
@@ -130,6 +134,7 @@ class CehrGptTokenizer(PreTrainedTokenizer):
             race_map: Optional[Dict[str, int]] = None,
             ontology: Optional[Ontology] = None,
             lazy_files: Optional[Dict[str, Tuple[str, str]]] = None,
+            concept_name_encoder: Optional[Dict[str, Any]] = None,
     ):
         """
         ``lazy_files`` maps a group ("lab_stats", "motor_task_info", "ontology") to a
@@ -161,6 +166,8 @@ class CehrGptTokenizer(PreTrainedTokenizer):
                 numeric_lab_stats or []
             )
         self._concept_name_mapping = concept_name_mapping
+        # what made the pretrained embeddings of the concept names, as ConceptNameEncoder.describe gives it
+        self.concept_name_encoder = concept_name_encoder
         self._oov_token_id = self._tokenizer.token_to_id(OUT_OF_VOCABULARY_TOKEN)
         self._padding_token_id = self._tokenizer.token_to_id(PAD_TOKEN)
         self._start_token_id = self._tokenizer.token_to_id(START_TOKEN)
@@ -594,6 +601,10 @@ class CehrGptTokenizer(PreTrainedTokenizer):
         return default_mapping
 
     @property
+    def concept_name_mapping(self) -> Dict[str, str]:
+        return self._concept_name_mapping
+
+    @property
     def pretrained_concept_embedding_model(self):
         return self._pretrained_concept_embedding_model
 
@@ -853,6 +864,10 @@ class CehrGptTokenizer(PreTrainedTokenizer):
 
         self._pretrained_concept_embedding_model.save(save_directory)
 
+        if self.concept_name_encoder:
+            with open(os.path.join(save_directory, PRETRAINED_EMBEDDING_EMBEDDER_FILE_NAME), "w") as f:
+                json.dump(self.concept_name_encoder, f)
+
         if push_to_hub:
             self._upload_modified_files(
                 save_directory,
@@ -1046,6 +1061,7 @@ class CehrGptTokenizer(PreTrainedTokenizer):
             demographics_stats["race_map"] if demographics_stats else None,
             ontology=ontology,
             lazy_files=lazy_files,
+            concept_name_encoder=read_embedder(pretrained_model_name_or_path),
         )
 
     @classmethod
@@ -1211,6 +1227,7 @@ class CehrGptTokenizer(PreTrainedTokenizer):
             gender_map=cehrgpt_tokenizer_copy._gender_map,
             race_map=cehrgpt_tokenizer_copy._race_map,
             ontology=cehrgpt_tokenizer_copy._ontology,
+            concept_name_encoder=cehrgpt_tokenizer_copy.concept_name_encoder,
         )
 
     @classmethod
