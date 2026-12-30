@@ -2,7 +2,7 @@ import hashlib
 import os
 from functools import partial
 from pathlib import Path
-from typing import Dict, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import datasets
 import numpy as np
@@ -97,6 +97,24 @@ def tokenizer_exists(tokenizer_name_or_path: str) -> bool:
         return False
 
 
+def get_pretrained_embeddings(
+    tokenizer: CehrGptTokenizer, cehrgpt_args: CehrGPTArguments
+) -> Tuple[List[int], np.ndarray]:
+    """
+    The token ids that have a pretrained embedding, and their vectors.
+
+    They are read from pretrained_embedding_path, so a tokenizer does not have to store them; without it,
+    they are the ones a tokenizer already carries.
+    """
+    source = PretrainedEmbeddings(cehrgpt_args.pretrained_embedding_path)
+    if not source.exists:
+        return tokenizer.pretrained_token_ids, tokenizer.pretrained_embeddings
+    rows = source.reverse_concept_id_map
+    concepts = [token for token in tokenizer.get_vocab() if token in rows]
+    vectors = source.pretrained_embeddings[[rows[concept] for concept in concepts]]
+    return tokenizer.encode(concepts), vectors
+
+
 def load_concept_names_and_ontology(
     data_args: DataTrainingArguments,
     cehrgpt_args: CehrGPTArguments,
@@ -167,7 +185,6 @@ def load_and_create_tokenizer(
             train_val_dataset,
             concept_name_mapping,
             data_args,
-            PretrainedEmbeddings(cehrgpt_args.pretrained_embedding_path),
             num_motor_tasks=(
                 cehrgpt_args.num_motor_tasks
                 if cehrgpt_args.include_motor_time_to_event
@@ -230,6 +247,9 @@ def load_and_create_model(
                 f"and will be used to pretrain on new datasets. The CEHR-GPT checkpoint must exist at {model_abspath}"
             )
             raise e
+    pretrained_token_ids, pretrained_embeddings = get_pretrained_embeddings(
+        tokenizer, cehrgpt_args
+    )
     try:
         model_config = CEHRGPTConfig.from_pretrained(
             model_abspath, attn_implementation=attn_implementation
@@ -238,8 +258,8 @@ def load_and_create_model(
         LOG.warning(e)
         if cehrgpt_args.causal_sfm:
             model_args.max_position_embeddings += 1
-        if len(tokenizer.pretrained_token_ids) > 0:
-            pretrained_embedding_dim = tokenizer.pretrained_embeddings.shape[1]
+        if len(pretrained_token_ids) > 0:
+            pretrained_embedding_dim = pretrained_embeddings.shape[1]
         else:
             pretrained_embedding_dim = model_args.hidden_size
 
@@ -266,7 +286,7 @@ def load_and_create_model(
             entropy_penalty=cehrgpt_args.entropy_penalty,
             entropy_penalty_alpha=cehrgpt_args.entropy_penalty_alpha,
             n_pretrained_embeddings_layers=cehrgpt_args.n_pretrained_embeddings_layers,
-            use_pretrained_embeddings=len(tokenizer.pretrained_token_ids) > 0,
+            use_pretrained_embeddings=len(pretrained_token_ids) > 0,
             pretrained_embedding_dim=pretrained_embedding_dim,
             apply_rotary=cehrgpt_args.apply_rotary,
             sample_packing_max_positions=(
@@ -325,10 +345,9 @@ def load_and_create_model(
         )
 
     model = CEHRGPT2LMHeadModel(model_config)
-    if tokenizer.pretrained_token_ids:
+    if pretrained_token_ids:
         model.cehrgpt.update_pretrained_embeddings(
-            tokenizer.pretrained_token_ids,
-            tokenizer.pretrained_embeddings,
+            pretrained_token_ids, pretrained_embeddings
         )
 
     LOG.info("Model vocab_size: %s", model.config.vocab_size)
@@ -597,9 +616,6 @@ def main():
                         dataset=dataset["train"],
                         data_args=data_args,
                         concept_name_mapping={},
-                        pretrained_concept_embedding_model=PretrainedEmbeddings(
-                            cehrgpt_args.pretrained_embedding_path
-                        ),
                         apply_entropy_filter=cehrgpt_args.apply_entropy_filter,
                         min_patient_count=cehrgpt_args.min_patient_count,
                     )
@@ -759,20 +775,19 @@ def main():
     if model.config.vocab_size < cehrgpt_tokenizer.vocab_size:
         model.resize_token_embeddings(cehrgpt_tokenizer.vocab_size)
         # Update the pretrained embedding weights if they are available
+        pretrained_token_ids, pretrained_embeddings = get_pretrained_embeddings(
+            cehrgpt_tokenizer, cehrgpt_args
+        )
         if model.config.use_pretrained_embeddings:
             model.cehrgpt.update_pretrained_embeddings(
-                cehrgpt_tokenizer.pretrained_token_ids,
-                cehrgpt_tokenizer.pretrained_embeddings,
+                pretrained_token_ids, pretrained_embeddings
             )
-        elif cehrgpt_tokenizer.pretrained_token_ids:
-            model.config.pretrained_embedding_dim = (
-                cehrgpt_tokenizer.pretrained_embeddings.shape[1]
-            )
+        elif pretrained_token_ids:
+            model.config.pretrained_embedding_dim = pretrained_embeddings.shape[1]
             model.config.use_pretrained_embeddings = True
             model.cehrgpt.initialize_pretrained_embeddings()
             model.cehrgpt.update_pretrained_embeddings(
-                cehrgpt_tokenizer.pretrained_token_ids,
-                cehrgpt_tokenizer.pretrained_embeddings,
+                pretrained_token_ids, pretrained_embeddings
             )
 
     if model.config.include_values and model.config.value_vocab_size < cehrgpt_tokenizer.value_vocab_size:
