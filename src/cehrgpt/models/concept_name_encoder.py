@@ -6,7 +6,7 @@ import torch
 
 
 class ConceptNameEncoder:
-    """Unit vectors of concept names: [CLS] for SapBERT, the last token for Qwen3 Embedding, else the token mean."""
+    """Unit vectors of concept names: [CLS] for SapBERT and BGE, the last token for Qwen3 Embedding, else the token mean."""
 
     def __init__(self, model_name: str, device=None, trust_remote_code: bool = False):
         self.model_name = model_name
@@ -22,7 +22,7 @@ class ConceptNameEncoder:
             return
         from transformers import AutoModel, AutoTokenizer
 
-        self.pooling = "cls" if "sapbert" in name else "last_token" if "qwen3-embedding" in name else "mean"
+        self.pooling = "cls" if "sapbert" in name or "/bge-" in name else "last_token" if "qwen3-embedding" in name else "mean"
         self.tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=trust_remote_code)
         self.model = AutoModel.from_pretrained(model_name, trust_remote_code=trust_remote_code).eval().to(self.device)
 
