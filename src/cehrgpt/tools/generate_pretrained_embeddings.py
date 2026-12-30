@@ -1,42 +1,23 @@
 import argparse
+import json
 import os
 import pickle
 
 import numpy as np
 import pandas as pd
-import torch
-from sklearn.preprocessing import normalize
 from tqdm import tqdm
-from transformers import AutoModel, AutoTokenizer
 
+from cehrgpt.models.concept_name_encoder import ConceptNameEncoder
 from cehrgpt.models.pretrained_embeddings import (
     PRETRAINED_EMBEDDING_CONCEPT_FILE_NAME,
+    PRETRAINED_EMBEDDING_EMBEDDER_FILE_NAME,
     PRETRAINED_EMBEDDING_VECTOR_FILE_NAME,
 )
 from cehrgpt.models.tokenization_hf_cehrgpt import CehrGptTokenizer
 
 
-def generate_embeddings_batch(texts, tokenizer, device, model):
-    input = tokenizer(
-        texts, return_tensors="pt", padding=True, truncation=True, max_length=512
-    )
-    input = {k: v.to(device) for k, v in input.items()}
-
-    with torch.no_grad():
-        outputs = model(**input)
-    embeddings = outputs.last_hidden_state.mean(dim=1).cpu().numpy()
-    return normalize(embeddings)
-
-
 def main(args):
-    tokenizer = AutoTokenizer.from_pretrained(
-        "dunzhang/stella_en_1.5B_v5", trust_remote_code=True
-    )
-    model = AutoModel.from_pretrained(
-        "dunzhang/stella_en_1.5B_v5", trust_remote_code=True
-    ).eval()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = model.to(device)
+    encoder = ConceptNameEncoder(args.encoder, trust_remote_code=True)
 
     print("Load cehrgpt tokenizer")
     cehrgpt_tokenizer = CehrGptTokenizer.from_pretrained(args.tokenizer_path)
@@ -64,9 +45,7 @@ def main(args):
         batched_concept_names = concept_names[i : i + args.batch_size]
         batched_concept_ids = concept_ids[i : i + args.batch_size]
         try:
-            batch_embeddings = generate_embeddings_batch(
-                batched_concept_names, tokenizer, device, model
-            )
+            batch_embeddings = encoder.embed(batched_concept_names).numpy()
             all_embeddings.extend(batch_embeddings)
             concept_dict.extend(
                 [
@@ -90,6 +69,13 @@ def main(args):
     ) as file:
         pickle.dump(concept_dict, file)
 
+    # which encoder made the vectors: the pretraining runner keeps it in the config of the model
+    with open(
+        os.path.join(args.output_folder_path, PRETRAINED_EMBEDDING_EMBEDDER_FILE_NAME),
+        "w",
+    ) as file:
+        json.dump(encoder.describe(), file)
+
 
 def create_arg_parser():
     parser = argparse.ArgumentParser(description="Create pretrained embeddings")
@@ -106,6 +92,13 @@ def create_arg_parser():
         action="store",
         help="The path for your concept_path",
         required=True,
+    )
+    parser.add_argument(
+        "--encoder",
+        dest="encoder",
+        action="store",
+        default="dunzhang/stella_en_1.5B_v5",
+        help="The encoder of the Hugging Face hub that embeds the concept names",
     )
     parser.add_argument(
         "--batch_size",
