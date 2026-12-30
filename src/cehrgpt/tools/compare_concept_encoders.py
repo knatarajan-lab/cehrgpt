@@ -75,13 +75,15 @@ def read_synonyms(path: str, ids, names):
 
 def score_synonyms(synonym_vectors, vectors, rows, chunk: int = 2048):
     """For each synonym: is its concept the nearest name, among the 10 nearest, and the cosine of the two names."""
-    own = (synonym_vectors * vectors[rows]).sum(1)
-    closer = torch.cat(
-        [
-            (synonym_vectors[first : first + chunk] @ vectors.T > own[first : first + chunk, None]).sum(1)
-            for first in range(0, len(rows), chunk)
-        ]
-    )
+    rows = torch.as_tensor(rows)
+    closer, own = [], []
+    for first in range(0, len(rows), chunk):
+        similarity = synonym_vectors[first : first + chunk] @ vectors.T
+        # the cosine to its own concept is read from the same product, so rounding cannot rank a concept below itself
+        cosine = similarity[torch.arange(len(similarity)), rows[first : first + chunk]]
+        closer.append((similarity > cosine[:, None]).sum(1))
+        own.append(cosine)
+    closer, own = torch.cat(closer), torch.cat(own)
     return np.stack([(closer == 0).float().numpy(), (closer < 10).float().numpy(), own.numpy()], axis=1)
 
 
