@@ -179,6 +179,7 @@ class CEHRGPTConfig(PretrainedConfig):
         token_to_time_token_mapping: Dict[int, List] = None,
         use_pretrained_embeddings=False,
         n_pretrained_embeddings_layers=2,
+        tie_pretrained_embeddings=False,
         pretrained_embedding_dim=768,
         pretrained_token_ids: List[int] = None,
         next_token_prediction_loss_weight=1.0,
@@ -341,6 +342,7 @@ class CEHRGPTConfig(PretrainedConfig):
         self.pretrained_embedding_dim = pretrained_embedding_dim
         self.pretrained_token_ids = pretrained_token_ids
         self.n_pretrained_embeddings_layers = n_pretrained_embeddings_layers
+        self.tie_pretrained_embeddings = tie_pretrained_embeddings
         # self.tie_word_embeddings = not use_pretrained_embeddings
 
         self.lab_token_penalty = lab_token_penalty
@@ -352,7 +354,9 @@ class CEHRGPTConfig(PretrainedConfig):
         # Class weights for fine-tuning
         self.class_weights = class_weights
 
-        kwargs["tie_word_embeddings"] = not use_pretrained_embeddings
+        kwargs["tie_word_embeddings"] = (
+            not use_pretrained_embeddings or tie_pretrained_embeddings
+        )
 
         super().__init__(bos_token_id=bos_token_id, eos_token_id=eos_token_id, **kwargs)
 

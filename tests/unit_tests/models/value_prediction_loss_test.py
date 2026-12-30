@@ -173,6 +173,35 @@ class TestConditionedValueHead(unittest.TestCase):
                 model.cehrgpt.concept_embeddings(next_token_ids), embeddings
             )
 
+    def test_tied_output_embeddings_are_the_input_embeddings(self):
+        model = build_model(
+            use_pretrained_embeddings=True,
+            pretrained_embedding_dim=16,
+            pretrained_token_ids=[8, 12],
+            tie_pretrained_embeddings=True,
+        )
+        self.assertIs(model.lm_head.weight, model.cehrgpt.wte.weight)
+        with torch.no_grad():
+            actual = model.cehrgpt.output_embeddings()
+            expected = model.cehrgpt.wte.weight.clone()
+            for token_id in (8, 12):
+                frozen = model.cehrgpt.pretrained_wte[0].weight[token_id]
+                expected[token_id] = model.cehrgpt.pretrained_wte[1:](frozen)
+        torch.testing.assert_close(actual, expected)
+        self.assertFalse(torch.allclose(actual[8], model.cehrgpt.wte.weight[8]))
+        # outside training they are built once, and again after the weights could have changed
+        self.assertIs(model.cehrgpt.output_embeddings(), actual)
+        model.train()
+        with torch.no_grad():
+            model.cehrgpt.pretrained_wte[1].weight.mul_(2.0)
+        model.eval()
+        with torch.no_grad():
+            torch.testing.assert_close(
+                model.cehrgpt.output_embeddings()[8],
+                model.cehrgpt.pretrained_wte(torch.tensor(8)),
+            )
+        self.assertFalse(torch.allclose(model.cehrgpt.output_embeddings()[8], actual[8]))
+
     def test_value_loss_trains_the_conditioning_layer(self):
         model = build_model().train()
         batch = make_batch(value_positions=[3, 4, 7])

@@ -278,6 +278,13 @@ class CehrGPTArguments:
             "help": "The number of feed forward layers for transforming pretrained embeddings to internal embeddings"
         },
     )
+    tie_pretrained_embeddings: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "With pretrained embeddings, the output layer scores a token against its input embedding "
+            "(the projected pretrained embedding where it has one), as in a model with tied weights."
+        },
+    )
     meds_visit_rules_file: Optional[str] = dataclasses.field(
         default=None,
         metadata={
