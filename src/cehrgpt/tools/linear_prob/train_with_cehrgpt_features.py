@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import pickle
@@ -17,6 +18,7 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from cehrgpt.tools.linear_prob.feature_io import (
     FEATURE_SETS,
+    GLOBAL,
     LOCAL,
     read_feature_info,
     resolve_feature_sets,
@@ -25,7 +27,7 @@ from cehrgpt.tools.linear_prob.feature_io import (
 
 DEFAULT_SEED = 42
 DEFAULT_CV_FOLDS = 5
-# The feature set that weighs the local half against the global half (see train_feature_set)
+# The feature set that weighs the task and the local features against the global ones (see train_feature_set)
 BLOCKWISE = "blockwise"
 
 
@@ -197,14 +199,13 @@ def variant_paths(output_dir: Path, name: str, as_saved: bool):
     return logistic_dir / "feature_processor.pickle", logistic_dir
 
 
-def scale_local(
-    features: np.ndarray, local_columns: Optional[slice], scale: Optional[float]
+def scale_blocks(
+    features: np.ndarray, block_columns: Dict[str, slice], scales: Dict[str, float]
 ) -> np.ndarray:
-    """The features with the (standardized) local columns multiplied by scale; unchanged when scale is None."""
-    if scale is None or local_columns is None:
-        return features
-    features = features.copy()
-    features[:, local_columns] *= scale
+    """The (standardized) features with the columns of each block multiplied by its scale."""
+    features = features.copy() if scales else features
+    for block, scale in scales.items():
+        features[:, block_columns[block]] *= scale
     return features
 
 
@@ -215,19 +216,19 @@ def train_feature_set(
     data: Dict[str, Any],
     features_data_dir: Path,
     output_dir: Path,
-    local_columns: Optional[slice] = None,
-    local_scales: Optional[Sequence[float]] = None,
+    block_columns: Optional[Dict[str, slice]] = None,
+    block_scales: Optional[Sequence[float]] = None,
 ) -> None:
     """
     Train and test the logistic regression on one feature set: columns of each feature vector, or all of it (None)
     for the vectors as they were saved, which keep the paths of a single model.
 
-    With local_scales (the blockwise set), the local columns of the standardized vectors are multiplied by each scale
-    in turn and the scale whose best C has the highest cross-validated ROC-AUC is kept. Multiplying the local columns
-    by a is the same as an L2 penalty 1/a**2 times stronger on them than on the global ones, so this gives the two
-    halves their own penalty; a scale of 0 is the global features alone.
+    With block_scales (the blockwise set), each of block_columns (the task and the local features, or one of them) in
+    the standardized vectors is multiplied by one of the scales, and of all the combinations the one whose best C has
+    the highest cross-validated ROC-AUC is kept. Multiplying a block by a is the same as an L2 penalty 1/a**2 times
+    stronger on it than on the global features, so this gives every block its own penalty; 0 leaves the block out.
     """
-    as_saved = columns is None and not local_scales
+    as_saved = columns is None and not block_scales
     feature_train, feature_test = data["feature_train"], data["feature_test"]
     feature_processor_path, logistic_dir = variant_paths(output_dir, name, as_saved)
     logistic_dir.mkdir(exist_ok=True, parents=True)
@@ -276,8 +277,10 @@ def train_feature_set(
         folds = cv_folds(
             train_dataset["boolean_value"], train_dataset["subject_id"], args
         )
-        model, local_scale, cv_by_scale = None, None, {}
-        for scale in local_scales or [None]:
+        model, best_scales, cv_by_scales = None, {}, {}
+        # one combination without scales when the set is not the blockwise one
+        for combination in itertools.product(block_scales or [], repeat=len(block_columns or {})):
+            scales = dict(zip(block_columns or {}, combination))
             candidate = LogisticRegressionCV(
                 Cs=getattr(args, "num_cs", None) or 10,
                 cv=folds,
@@ -287,27 +290,29 @@ def train_feature_set(
                 n_jobs=8,
             )
             candidate.fit(
-                scale_local(train_dataset["features"], local_columns, scale),
+                scale_blocks(train_dataset["features"], block_columns, scales),
                 train_dataset["boolean_value"],
             )
-            if scale is not None:
-                cv_by_scale[scale] = best_cv_roc_auc(candidate)
-                print(f"Logistic ({name}): local scale {scale}, CV ROC-AUC {cv_by_scale[scale]:.4f}")
+            if scales:
+                label = ", ".join(f"{block} {scale}" for block, scale in scales.items())
+                cv_by_scales[label] = best_cv_roc_auc(candidate)
+                print(f"Logistic ({name}): scales {label}, CV ROC-AUC {cv_by_scales[label]:.4f}")
             if model is None or best_cv_roc_auc(candidate) > best_cv_roc_auc(model):
-                model, local_scale = candidate, scale
-        if local_scale is not None:
-            # the scale is part of the model: the test features are scaled the same way
-            model.local_scale_ = local_scale
-            model.cv_roc_auc_by_local_scale_ = cv_by_scale
+                model, best_scales = candidate, scales
+        if best_scales:
+            # the scales are part of the model: the test features are scaled the same way
+            model.block_scales_ = best_scales
+            model.cv_roc_auc_by_scales_ = cv_by_scales
         with open(logistic_model_file, "wb") as f:
             pickle.dump(model, f)
 
     test_dataset = prepare_dataset(
         feature_test, feature_processor, data["test_vectors"], columns
     )
-    test_dataset["features"] = scale_local(
-        test_dataset["features"], local_columns, getattr(model, "local_scale_", None)
-    )
+    if block_scales:
+        test_dataset["features"] = scale_blocks(
+            test_dataset["features"], block_columns, model.block_scales_
+        )
 
     y_pred = model.predict_proba(test_dataset["features"])[:, 1]
     logistic_predictions = pl.DataFrame(
@@ -338,11 +343,9 @@ def train_feature_set(
         "C": float(model.C_[0]),
         "cv": "stratified" if getattr(args, "disable_group_cv_by_subject", False) else "grouped by subject",
     }
-    if getattr(model, "local_scale_", None) is not None:
-        metrics["local_scale"] = float(model.local_scale_)
-        metrics["cv_roc_auc_by_local_scale"] = {
-            str(k): v for k, v in model.cv_roc_auc_by_local_scale_.items()
-        }
+    if block_scales:
+        metrics.update({f"{block}_scale": scale for block, scale in model.block_scales_.items()})
+        metrics["cv_roc_auc_by_scales"] = model.cv_roc_auc_by_scales_
     print(f"Logistic ({name}):", features_data_dir.name, metrics)
     with open(logistic_test_result_file, "w") as f:
         json.dump(metrics, f, indent=4)
@@ -398,13 +401,14 @@ def main(args):
                 )
         else:
             pending[name] = columns
-    local_scales = getattr(args, "local_block_scales", None)
-    local_columns = None
-    if local_scales:
-        # the local columns of the combined vectors; an error when the vectors were not saved combined
-        local_columns = resolve_feature_sets([LOCAL], num_features, info, getattr(args, "hidden_size", None))[LOCAL]
+    block_scales = getattr(args, "local_block_scales", None)
+    block_columns = None
+    if block_scales:
+        # the blocks next to the global features; an error when the vectors are the global features alone
+        blocks = [name for name in (info["layout"] if info else []) if name != GLOBAL] or [LOCAL]
+        block_columns = resolve_feature_sets(blocks, num_features, info, getattr(args, "hidden_size", None))
     blockwise_dir = variant_paths(output_dir, BLOCKWISE, False)[1]
-    train_blockwise = bool(local_scales) and not (blockwise_dir / "metrics.json").exists()
+    train_blockwise = bool(block_scales) and not (blockwise_dir / "metrics.json").exists()
     if not pending and not train_blockwise:
         return
 
@@ -426,7 +430,7 @@ def main(args):
         train_feature_set(args, name, columns, data, features_data_dir, output_dir)
     if train_blockwise:
         train_feature_set(
-            args, BLOCKWISE, None, data, features_data_dir, output_dir, local_columns, local_scales
+            args, BLOCKWISE, None, data, features_data_dir, output_dir, block_columns, block_scales
         )
 
 
@@ -447,11 +451,12 @@ if __name__ == "__main__":
         nargs="+",
         choices=["all", *FEATURE_SETS],
         default=None,
-        help="The features to train a logistic regression on: concatenated (the saved vectors, global then local), "
-        "global (the linear probe state) and local (the last token state). The global and the local features "
+        help="The features to train a logistic regression on: concatenated (the saved vectors), global (the linear "
+        "probe state), task (the embeddings of the patient for MOTOR tasks, extracted with --motor_task_features) "
+        "and local (the last token state). The global and the local features "
         "can only be told apart in features that were extracted with --combine_global_local_features true "
         "(twice the hidden size). Default: all of them when the features allow, else the saved vectors. "
-        "The saved vectors are written to logistic/, the others to logistic_global/ and logistic_local/",
+        "The saved vectors are written to logistic/, the others to logistic_global/, logistic_task/ and logistic_local/",
     )
     parser.add_argument(
         "--seed",
@@ -482,10 +487,10 @@ if __name__ == "__main__":
         "--local_block_scales",
         nargs="+",
         type=float,
-        help="Also train the blockwise model on combined features, written to logistic_blockwise/: the "
-        "standardized local columns are multiplied by each of these scales (e.g. 0 0.25 0.5 1) and the scale with "
-        "the best cross-validated ROC-AUC is kept, which gives the local features their own L2 penalty. "
-        "0 is the global features alone and 1 the concatenated ones",
+        help="Also train the blockwise model, written to logistic_blockwise/: the standardized local features, and the "
+        "task features when they were extracted, are each multiplied by one of these scales (e.g. 0 0.25 0.5 1) and "
+        "the combination with the best cross-validated ROC-AUC is kept, which gives every block its own L2 penalty. "
+        "All 0 is the global features alone and all 1 the concatenated ones",
     )
     parser.add_argument(
         "--hidden_size",

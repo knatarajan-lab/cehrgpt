@@ -575,7 +575,7 @@ def main():
     # What the training needs to know to take the global or the local features out of the vectors
     num_features = None
     global_is_last_hidden_state = False
-    global_size = None
+    task_size = 0
 
     for split, data_loader in data_loaders:
         feature_output_folder = (
@@ -628,7 +628,7 @@ def main():
                 linear_prob_hs = cehrgpt_output.linear_prob_hidden_states
                 if linear_prob_hs is None:
                     linear_prob_hs = cehrgpt_output.hidden_states[-1]
-                    global_is_last_hidden_state = not motor_tasks
+                    global_is_last_hidden_state = True
 
                 if cehrgpt_args.sample_packing:
                     global_features = extract_features_from_packed_sequence(
@@ -638,10 +638,11 @@ def main():
                 else:
                     global_features = linear_prob_hs[..., -1, :]
                 if motor_tasks:
-                    global_features = cehrgpt_model.motor_tte.embed(
+                    task_features = cehrgpt_model.motor_tte.embed(
                         global_features, motor_tasks
                     ).flatten(1)
-                    global_size = int(global_features.shape[-1])
+                    task_size = int(task_features.shape[-1])
+                    global_features = torch.cat([global_features, task_features], dim=-1)
                 features = global_features.cpu().float().detach().numpy()
 
                 if cehrgpt_args.sample_packing:
@@ -698,8 +699,8 @@ def main():
             num_features,
             combined=bool(cehrgpt_args.combine_global_local_features),
             global_is_last_hidden_state=global_is_last_hidden_state,
-            global_size=global_size,
             motor_tasks=motor_concepts,
+            task_size=task_size,
         )
         LOG.info("The layout of the features: %s", info)
 

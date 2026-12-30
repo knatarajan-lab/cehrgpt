@@ -519,18 +519,22 @@ def combine_probabilities(
     return -np.expm1(np.log1p(-np.clip(probabilities, 0.0, 1.0 - 1e-12)).sum(axis=1))
 
 
-def global_features(features: np.ndarray, hidden_size: int) -> np.ndarray:
+def saved_task_size(features_folder: str) -> int:
+    """The width of the embeddings for MOTOR tasks in the vectors of a features_with_label/<split>_features folder."""
+    info = read_feature_info(Path(features_folder).expanduser().parent.parent)
+    return info.get("task_size", 0) if info else 0
+
+
+def global_features(features: np.ndarray, hidden_size: int, task_size: int = 0) -> np.ndarray:
     """
     The linear probing state, which is what the MOTOR head reads, out of the saved feature vectors.
 
     The extraction saves that state alone (the hidden size) or followed by the last-token state of
     the base model ([global | local], twice the hidden size, see write_feature_info); the first
-    half is then the one the head was trained on.
+    half is then the one the head was trained on. Embeddings for MOTOR tasks, task_size wide, follow it.
     """
     width = features.shape[1]
-    if width == hidden_size:
-        return features
-    if width == 2 * hidden_size:
+    if width - task_size in (hidden_size, 2 * hidden_size):
         return features[:, :hidden_size]
     raise ValueError(
         f"The features are {width}-dimensional, which is neither the model's hidden size {hidden_size} "
@@ -553,13 +557,14 @@ def load_features_and_labels(
     total = sum(pq.ParquetFile(f).metadata.num_rows for f in files)
     fraction = 1.0 if not max_rows else min(1.0, max_rows / max(total, 1))
     rng = np.random.RandomState(seed)
+    task_size = saved_task_size(folder)
     features, labels = [], []
     for batch in iter_feature_batches(folder, 8192, [label_column]):
         if label_column not in batch:
             raise ValueError(f"The training features have no column {label_column!r}")
         keep = rng.rand(len(batch["features"])) < fraction if fraction < 1.0 else np.ones(len(batch["features"]), bool)
         kept = batch["features"][keep]
-        features.append(global_features(kept, hidden_size) if hidden_size else kept)
+        features.append(global_features(kept, hidden_size, task_size) if hidden_size else kept)
         labels.append(batch[label_column][keep])
     return np.concatenate(features), np.concatenate(labels).astype(int)
 
@@ -687,9 +692,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
     outcome_window = parse_window(args.outcome_window) if args.outcome_window else windows[0]
     if outcome and outcome_window not in windows:
         windows.append(outcome_window)
-    info = read_feature_info(Path(args.features_folder).parent.parent)
-    if info and info.get("motor_tasks"):
-        raise ValueError("These features are embeddings for MOTOR tasks; extract them without motor_task_features")
+    task_size = saved_task_size(args.features_folder)
     tasks = resolve_tasks(tokenizer, names, concepts)
     task_indices = [index for index, _, _ in tasks]
     outcome_columns = [concepts.index(c) for c in outcome]
@@ -714,7 +717,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
                     "The features are %s wide, the global and the local states combined: the first %s "
                     "(the global state) are used", saved_width, config.n_embd,
                 )
-        features = global_features(batch["features"], config.n_embd)
+        features = global_features(batch["features"], config.n_embd, task_size)
         gap = torch.from_numpy(np.array(batch[args.gap_days_column], dtype=np.float32)) if args.gap_days_column else None
         if gap is None and args.gap_days:
             gap = torch.full((features.shape[0],), float(args.gap_days))

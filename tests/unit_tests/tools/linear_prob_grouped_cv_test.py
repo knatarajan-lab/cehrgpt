@@ -60,15 +60,15 @@ class BlockwiseTest(unittest.TestCase):
         train.main(make_args(self.root, feature_sets=["global"], local_block_scales=scales))
         metrics = metrics_of(self.root, "logistic_blockwise")
         self.assertIn(metrics["local_scale"], scales)
-        by_scale = metrics["cv_roc_auc_by_local_scale"]
-        self.assertEqual(sorted(by_scale), sorted(str(s) for s in scales))
-        self.assertAlmostEqual(by_scale[str(metrics["local_scale"])], max(by_scale.values()))
+        by_scale = metrics["cv_roc_auc_by_scales"]
+        self.assertEqual(sorted(by_scale), sorted(f"local {s}" for s in scales))
+        self.assertAlmostEqual(by_scale[f"local {metrics['local_scale']}"], max(by_scale.values()))
         self.assertAlmostEqual(metrics["cv_roc_auc"], max(by_scale.values()))
         self.assertGreater(metrics["roc_auc"], 0.9)
         with open(self.root / "logistic_blockwise" / "model.pickle", "rb") as f:
             model = pickle.load(f)
         self.assertEqual(model.coef_.shape[1], 2 * HIDDEN)
-        self.assertEqual(model.local_scale_, metrics["local_scale"])
+        self.assertEqual(model.block_scales_, {"local": metrics["local_scale"]})
         self.assertTrue((self.root / "logistic_blockwise" / "feature_processor.pickle").exists())
 
     def test_a_scale_of_zero_is_the_global_features_alone(self):

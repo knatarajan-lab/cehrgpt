@@ -488,9 +488,9 @@ class CehrGPTArguments:
     motor_task_features: Optional[List[str]] = dataclasses.field(
         default=None,
         metadata={
-            "help": "Feature extraction: save the embeddings of the patient for these MOTOR tasks (concept ids), side "
-            "by side, as the global features instead of the linear prob state, which is kept when none of them is a "
-            "MOTOR task. Needs a model with motor_task_embedding"
+            "help": "Feature extraction: also save the embeddings of the patient for these MOTOR tasks (concept ids), "
+            "side by side, right after the global features. A concept that is not a MOTOR task is left out. Needs a "
+            "model with motor_task_embedding"
         },
     )
     explain_target: Literal["global", "local"] = dataclasses.field(
