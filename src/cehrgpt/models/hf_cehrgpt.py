@@ -344,14 +344,17 @@ class MotorTaskHead(nn.Module):
         # Initialise task_layer bias with log2(prevalence_rate) per task so the
         # model starts with calibrated log-hazard predictions (matching the
         # original MOTOR implementation) rather than zero for all tasks.
-        if task_prevalence_rates is not None:
-            start_bias = torch.log2(
-                torch.tensor(task_prevalence_rates, dtype=torch.float32)
-            )
-            self.task_layer.bias.data = start_bias
+        self.task_prevalence_rates = task_prevalence_rates
+        self.reset_task_bias()
         self.task_time_bias = nn.Parameter(
             torch.zeros(1, self.motor_num_time_pieces, motor_tte_vocab_size)
         )
+
+    def reset_task_bias(self):
+        if self.task_prevalence_rates is not None:
+            self.task_layer.bias.data.copy_(
+                torch.log2(torch.tensor(self.task_prevalence_rates))
+            )
 
     def forward(self, x):
         # Ensure scale is positive
@@ -475,6 +478,9 @@ class CEHRGPTPreTrainedModel(PreTrainedModel):
             module.weight.data.fill_(1.0)
         elif isinstance(module, RMSNorm):
             module.weight.data.fill_(1.0)
+        elif isinstance(module, MotorTaskHead):
+            # Its linear layers were initialized before it, with a bias of zero
+            module.reset_task_bias()
 
         # Reinitialize selected weights subject to the OpenAI GPT-2 Paper Scheme:
         #   > A modified initialization which accounts for the accumulation on the residual path with model depth. Scale
