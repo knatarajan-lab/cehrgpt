@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import polars as pl
 import pyarrow.dataset as pa_dataset
-from sklearn.linear_model import LogisticRegression, LogisticRegressionCV
+from sklearn.linear_model import LogisticRegressionCV
 from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.metrics import auc, precision_recall_curve, roc_auc_score
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
@@ -338,12 +338,13 @@ def train_feature_set(
             model.cv_roc_auc_by_scales_ = cv_by_scales
         if data["validation_ids"] is not None:
             # model is refit on all the subjects: score the validation ones with the fit that did not see them
-            fit, held_out = folds[0]
+            held_out = folds[0][1]
+            best_c = next(iter(model.scores_.values()))[0].argmax()
+            coefficients = next(iter(model.coefs_paths_.values()))[0, best_c]  # the intercept is the last one
             features = scale_blocks(train_dataset["features"], block_columns, best_scales)
             labels, subject_ids = train_dataset["boolean_value"], train_dataset["subject_id"]
-            candidate = LogisticRegression(C=model.C_[0], max_iter=1000).fit(features[fit], labels[fit])
             model.validation_ = validation_summary(
-                labels[held_out], candidate.decision_function(features[held_out]), subject_ids[held_out]
+                labels[held_out], features[held_out] @ coefficients[:-1] + coefficients[-1], subject_ids[held_out]
             )
         with open(logistic_model_file, "wb") as f:
             pickle.dump(model, f)
