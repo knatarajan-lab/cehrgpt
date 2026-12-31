@@ -1,11 +1,19 @@
+import json
 import pickle
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 import numpy as np
 
 PRETRAINED_EMBEDDING_VECTOR_FILE_NAME = "pretrained_embedding_vectors.npy"
 PRETRAINED_EMBEDDING_CONCEPT_FILE_NAME = "pretrained_embedding_concepts.pkl"
+PRETRAINED_EMBEDDING_EMBEDDER_FILE_NAME = "pretrained_embedding_embedder.json"
+
+
+def read_embedder(folder: Optional[str]) -> Optional[Dict]:
+    """The encoder that made the vectors of a folder, if the folder says so."""
+    file = Path(folder) / PRETRAINED_EMBEDDING_EMBEDDER_FILE_NAME if folder else None
+    return json.loads(file.read_text()) if file and file.exists() else None
 
 
 class PretrainedEmbeddings:

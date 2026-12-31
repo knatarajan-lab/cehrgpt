@@ -1,8 +1,9 @@
 import hashlib
 import os
+import shutil
 from functools import partial
 from pathlib import Path
-from typing import Dict, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import datasets
 import numpy as np
@@ -37,7 +38,11 @@ from cehrgpt.data.hf_cehrgpt_dataset_mapping import MedToCehrGPTDatasetMapping
 from cehrgpt.data.meds_dataset import create_meds_dataset
 from cehrgpt.models.config import CEHRGPTConfig
 from cehrgpt.models.hf_cehrgpt import CEHRGPT2LMHeadModel
-from cehrgpt.models.pretrained_embeddings import PretrainedEmbeddings
+from cehrgpt.models.pretrained_embeddings import (
+    PRETRAINED_EMBEDDING_EMBEDDER_FILE_NAME,
+    PretrainedEmbeddings,
+    read_embedder,
+)
 from cehrgpt.models.tokenization_hf_cehrgpt import CehrGptTokenizer
 from cehrgpt.omop.ontology import Ontology
 from cehrgpt.runners.data_utils import get_torch_dtype, load_patient_splits, filter_by_patient_ids
@@ -95,6 +100,24 @@ def tokenizer_exists(tokenizer_name_or_path: str) -> bool:
     except Exception:
         LOG.info(f"The tokenizer does not exist at {tokenizer_name_or_path}")
         return False
+
+
+def get_pretrained_embeddings(
+    tokenizer: CehrGptTokenizer, cehrgpt_args: CehrGPTArguments
+) -> Tuple[List[int], np.ndarray]:
+    """
+    The token ids that have a pretrained embedding, and their vectors.
+
+    They are read from pretrained_embedding_path, so a tokenizer does not have to store them; without it,
+    they are the ones a tokenizer already carries.
+    """
+    source = PretrainedEmbeddings(cehrgpt_args.pretrained_embedding_path)
+    if not source.exists:
+        return tokenizer.pretrained_token_ids, tokenizer.pretrained_embeddings
+    rows = source.reverse_concept_id_map
+    concepts = [token for token in tokenizer.get_vocab() if token in rows]
+    vectors = source.pretrained_embeddings[[rows[concept] for concept in concepts]]
+    return tokenizer.encode(concepts), vectors
 
 
 def load_concept_names_and_ontology(
@@ -167,7 +190,6 @@ def load_and_create_tokenizer(
             train_val_dataset,
             concept_name_mapping,
             data_args,
-            PretrainedEmbeddings(cehrgpt_args.pretrained_embedding_path),
             num_motor_tasks=(
                 cehrgpt_args.num_motor_tasks
                 if cehrgpt_args.include_motor_time_to_event
@@ -242,6 +264,9 @@ def load_and_create_model(
                 f"and will be used to pretrain on new datasets. The CEHR-GPT checkpoint must exist at {model_abspath}"
             )
             raise e
+    pretrained_token_ids, pretrained_embeddings = get_pretrained_embeddings(
+        tokenizer, cehrgpt_args
+    )
     try:
         model_config = CEHRGPTConfig.from_pretrained(
             model_abspath, attn_implementation=attn_implementation
@@ -250,8 +275,8 @@ def load_and_create_model(
         LOG.warning(e)
         if cehrgpt_args.causal_sfm:
             model_args.max_position_embeddings += 1
-        if len(tokenizer.pretrained_token_ids) > 0:
-            pretrained_embedding_dim = tokenizer.pretrained_embeddings.shape[1]
+        if len(pretrained_token_ids) > 0:
+            pretrained_embedding_dim = pretrained_embeddings.shape[1]
         else:
             pretrained_embedding_dim = model_args.hidden_size
 
@@ -278,7 +303,8 @@ def load_and_create_model(
             entropy_penalty=cehrgpt_args.entropy_penalty,
             entropy_penalty_alpha=cehrgpt_args.entropy_penalty_alpha,
             n_pretrained_embeddings_layers=cehrgpt_args.n_pretrained_embeddings_layers,
-            use_pretrained_embeddings=len(tokenizer.pretrained_token_ids) > 0,
+            tie_pretrained_embeddings=cehrgpt_args.tie_pretrained_embeddings,
+            use_pretrained_embeddings=len(pretrained_token_ids) > 0,
             pretrained_embedding_dim=pretrained_embedding_dim,
             apply_rotary=cehrgpt_args.apply_rotary,
             sample_packing_max_positions=(
@@ -340,10 +366,13 @@ def load_and_create_model(
         )
 
     model = CEHRGPT2LMHeadModel(model_config)
-    if tokenizer.pretrained_token_ids:
+    if pretrained_token_ids:
         model.cehrgpt.update_pretrained_embeddings(
-            tokenizer.pretrained_token_ids,
-            tokenizer.pretrained_embeddings,
+            pretrained_token_ids, pretrained_embeddings
+        )
+        # which encoder made the vectors, when their folder says so
+        model.config.pretrained_embedder = read_embedder(
+            cehrgpt_args.pretrained_embedding_path
         )
 
     LOG.info("Model vocab_size: %s", model.config.vocab_size)
@@ -611,9 +640,11 @@ def main():
                         cehrgpt_tokenizer=cehrgpt_tokenizer,
                         dataset=dataset["train"],
                         data_args=data_args,
-                        concept_name_mapping={},
-                        pretrained_concept_embedding_model=PretrainedEmbeddings(
-                            cehrgpt_args.pretrained_embedding_path
+                        # the names of the new tokens, to embed them
+                        concept_name_mapping=(
+                            load_concept_names_and_ontology(data_args, cehrgpt_args, dataset)[0]
+                            if cehrgpt_args.concept_name_encoder
+                            else {}
                         ),
                         apply_entropy_filter=cehrgpt_args.apply_entropy_filter,
                         min_patient_count=cehrgpt_args.min_patient_count,
@@ -710,6 +741,25 @@ def main():
     if cehrgpt_args.include_motor_time_to_event:
         cehrgpt_tokenizer.set_motor_ancestor_tasks(cehrgpt_args.motor_ancestor_tasks)
 
+    if cehrgpt_args.concept_name_encoder:
+        embedding_path = os.path.expanduser(cehrgpt_args.pretrained_embedding_path)
+        if is_main_process(training_args.local_rank):
+            # imported here: only this step needs sentence-transformers
+            from cehrgpt.models.concept_name_encoder import embed_concept_names
+
+            embed_concept_names(
+                cehrgpt_tokenizer.concept_name_mapping,
+                cehrgpt_args.concept_name_encoder,
+                embedding_path,
+            )
+            shutil.copy(
+                os.path.join(embedding_path, PRETRAINED_EMBEDDING_EMBEDDER_FILE_NAME),
+                tokenizer_name_or_path,
+            )
+        if dist.is_available() and dist.is_initialized():
+            dist.barrier()
+        cehrgpt_tokenizer.concept_name_encoder = read_embedder(embedding_path)
+
     model = load_and_create_model(model_args, cehrgpt_args, cehrgpt_tokenizer)
 
     # Try to update motor tte vocab size if the new configuration is different from the existing one
@@ -781,20 +831,19 @@ def main():
     if model.config.vocab_size < cehrgpt_tokenizer.vocab_size:
         model.resize_token_embeddings(cehrgpt_tokenizer.vocab_size)
         # Update the pretrained embedding weights if they are available
+        pretrained_token_ids, pretrained_embeddings = get_pretrained_embeddings(
+            cehrgpt_tokenizer, cehrgpt_args
+        )
         if model.config.use_pretrained_embeddings:
             model.cehrgpt.update_pretrained_embeddings(
-                cehrgpt_tokenizer.pretrained_token_ids,
-                cehrgpt_tokenizer.pretrained_embeddings,
+                pretrained_token_ids, pretrained_embeddings
             )
-        elif cehrgpt_tokenizer.pretrained_token_ids:
-            model.config.pretrained_embedding_dim = (
-                cehrgpt_tokenizer.pretrained_embeddings.shape[1]
-            )
+        elif pretrained_token_ids:
+            model.config.pretrained_embedding_dim = pretrained_embeddings.shape[1]
             model.config.use_pretrained_embeddings = True
             model.cehrgpt.initialize_pretrained_embeddings()
             model.cehrgpt.update_pretrained_embeddings(
-                cehrgpt_tokenizer.pretrained_token_ids,
-                cehrgpt_tokenizer.pretrained_embeddings,
+                pretrained_token_ids, pretrained_embeddings
             )
 
     if model.config.include_values and model.config.value_vocab_size < cehrgpt_tokenizer.value_vocab_size:

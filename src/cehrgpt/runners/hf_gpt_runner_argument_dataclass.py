@@ -167,6 +167,13 @@ class CehrGPTArguments:
         default=None,
         metadata={"help": "The path to the concept pretrained embeddings"},
     )
+    concept_name_encoder: Optional[str] = dataclasses.field(
+        default=None,
+        metadata={
+            "help": "An encoder of the Hugging Face hub: pretraining embeds the concept names of the tokenizer "
+            "with it into pretrained_embedding_path, if that folder has no embeddings yet."
+        },
+    )
     retrain_with_full: Optional[bool] = dataclasses.field(
         default=False,
         metadata={
@@ -269,6 +276,13 @@ class CehrGPTArguments:
         default=2,
         metadata={
             "help": "The number of feed forward layers for transforming pretrained embeddings to internal embeddings"
+        },
+    )
+    tie_pretrained_embeddings: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "With pretrained embeddings, the output layer scores a token against its input embedding "
+            "(the projected pretrained embedding where it has one), as in a model with tied weights."
         },
     )
     meds_visit_rules_file: Optional[str] = dataclasses.field(

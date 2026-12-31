@@ -521,6 +521,38 @@ class EndToEndTest(unittest.TestCase):
         with open(os.path.join(output, "metrics.json")) as f:
             self.assertEqual(json.load(f)["outcome"]["zero_shot"]["n"], 30)
 
+    def test_cv_roc_auc_uses_the_folds_of_the_linear_probe(self):
+        from sklearn.metrics import roc_auc_score
+        from sklearn.model_selection import StratifiedGroupKFold
+
+        from cehrgpt.tools.linear_prob.train_with_cehrgpt_features import order_samples
+
+        rng = np.random.RandomState(3)
+        frame = pd.DataFrame(
+            {
+                "subject_id": rng.randint(0, 60, 300),
+                "prediction_time": pd.to_datetime(rng.randint(0, 10**9, 300), unit="s"),
+                "boolean_value": rng.randint(0, 2, 300),
+                "features": [rng.randn(2) for _ in range(300)],
+                "score": rng.rand(300),
+            }
+        )
+        # the probe's side, spelled out: its order of the samples, then its splitter
+        probe = order_samples(frame)
+        labels, subjects = probe["boolean_value"].to_numpy(), probe["subject_id"].to_numpy()
+        splitter = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
+        expected = np.mean(
+            [
+                roc_auc_score(labels[test], probe["score"].to_numpy()[test])
+                for _, test in splitter.split(labels, labels, groups=subjects)
+            ]
+        )
+        # the tool sees the samples in the order of the files
+        actual = zs.cv_roc_auc(
+            frame["boolean_value"].to_numpy(), frame["score"].to_numpy(), frame["subject_id"].to_numpy()
+        )
+        self.assertAlmostEqual(actual, expected, places=12)
+
     def test_the_outcome_window_is_predicted_even_if_not_listed(self):
         metrics, output, _ = self.run_cli("--outcome_concepts", self.codes[0], "--windows", "30", "--outcome_window", "60-120")
         self.assertIn("60-120", metrics["windows"])
