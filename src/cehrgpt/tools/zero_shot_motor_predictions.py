@@ -528,6 +528,28 @@ def combine_probabilities(
     return -np.expm1(np.log1p(-np.clip(probabilities, 0.0, 1.0 - 1e-12)).sum(axis=1))
 
 
+def cv_roc_auc(labels: np.ndarray, scores: np.ndarray, subject_ids: np.ndarray) -> Optional[float]:
+    """
+    The mean AUROC over the folds that the linear probe picks C with, to compare with its cv_roc_auc.
+
+    The folds depend on the subjects and their labels only, so the features folder of the probe's
+    training split gives the probe's folds. None when the folds cannot be made or one has a single class.
+    """
+    from sklearn.metrics import roc_auc_score
+
+    from cehrgpt.tools.linear_prob.train_with_cehrgpt_features import cv_folds
+
+    labels = np.asarray(labels).astype(int)
+    # an empty namespace: the default folds and seed of the probe
+    try:
+        folds = cv_folds(labels, subject_ids, argparse.Namespace())
+    except ValueError:  # fewer subjects or samples of a class than folds
+        return None
+    if any(labels[test].min() == labels[test].max() for _, test in folds):
+        return None
+    return float(np.mean([roc_auc_score(labels[test], scores[test]) for _, test in folds]))
+
+
 def global_features(features: np.ndarray, hidden_size: int) -> np.ndarray:
     """
     The linear probing state, which is what the MOTOR head reads, out of the saved feature vectors.
@@ -800,6 +822,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
             "window_days": window_name(outcome_window),
             "combine": args.combine if len(outcome) > 1 else "single task",
             "zero_shot": evaluate_predictions(labels_of_outcome, combined),
+            "zero_shot_cv_roc_auc": cv_roc_auc(labels_of_outcome, combined, np.concatenate(outcome_subjects)),
             "num_trials": args.num_trials if args.combine == "sampled" and len(outcome) > 1 else None,
             "zero_shot_by_mean_events": (
                 evaluate_predictions(labels_of_outcome, sampled_events, is_probability=False) if sampled_events is not None else None
