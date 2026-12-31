@@ -5,9 +5,15 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
+from datasets import Dataset, DatasetDict
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+from sklearn.preprocessing import StandardScaler
 
 from cehrgpt.tools.linear_prob import train_with_cehrgpt_features as train
 from cehrgpt.tools.linear_prob.feature_io import write_feature_info
+from cehrgpt.tools.zero_shot_motor_predictions import cv_roc_auc
 
 from .linear_prob_feature_sets_test import HIDDEN, make_args, metrics_of, write_split
 
@@ -98,6 +104,32 @@ class BlockwiseTest(unittest.TestCase):
         metrics = metrics_of(self.root, "logistic_blockwise")
         self.assertGreater(metrics["roc_auc"], 0.9)
         self.assertAlmostEqual(metrics["roc_auc"], metrics_of(self.root, "logistic_task")["roc_auc"], places=6)
+
+    def test_the_validation_patients_of_pretraining_replace_the_folds(self):
+        self.combined(informative=slice(0, 1))
+        held_out = np.arange(0, 400, 5)  # subject i is row i; 9999 is not in the cohort
+        DatasetDict(
+            train=Dataset.from_dict({"person_id": np.setdiff1d(np.arange(400), held_out)}),
+            validation=Dataset.from_dict({"person_id": [*held_out, 9999]}),
+        ).save_to_disk(str(self.root / "tokenized"))
+        path = str(self.root / "tokenized")
+        train.main(make_args(self.root, feature_sets=["concatenated"], validation_dataset_path=path))
+        metrics = metrics_of(self.root, "logistic")
+        # by hand: fit without the validation patients, score them
+        frame = pd.read_parquet(self.root / "features_with_label" / "train_features")
+        x, y = StandardScaler().fit_transform(np.stack(frame["features"])), frame["boolean_value"].to_numpy()
+        fit = np.setdiff1d(np.arange(400), held_out)
+        model = LogisticRegression(C=metrics["C"], max_iter=1000).fit(x[fit], y[fit])
+        self.assertAlmostEqual(
+            metrics["cv_roc_auc"], roc_auc_score(y[held_out], model.decision_function(x[held_out])), places=3
+        )
+        self.assertEqual(metrics["validation"]["num_samples"], 80)
+        self.assertEqual(metrics["validation"]["num_positives"], y[held_out].sum())
+        low, high = metrics["validation"]["roc_auc_95_ci"]
+        self.assertTrue(low < metrics["cv_roc_auc"] < high)
+        # the zero-shot tool scores the same patients
+        actual = cv_roc_auc(y, x[:, 0], np.arange(400), train.read_validation_ids(path))
+        self.assertAlmostEqual(actual, roc_auc_score(y[held_out], x[held_out, 0]))
 
     def test_blockwise_needs_combined_features(self):
         write_split(self.root, "train", 100, 0, HIDDEN, slice(0, HIDDEN))

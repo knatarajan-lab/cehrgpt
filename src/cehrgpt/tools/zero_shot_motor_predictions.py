@@ -71,6 +71,7 @@ from cehrgpt.models.config import CEHRGPTConfig
 from cehrgpt.models.hf_cehrgpt import MotorTaskHead, build_motor_head
 from cehrgpt.tokenization.tokenization_cehrgpt import CehrGptTokenizer
 from cehrgpt.tools.linear_prob.feature_io import read_feature_info
+from cehrgpt.tools.linear_prob.train_with_cehrgpt_features import read_validation_ids, validation_summary
 
 LOG = logging.getLogger(__name__)
 HEAD_PREFIX = "motor_tte."
@@ -519,12 +520,14 @@ def combine_probabilities(
     return -np.expm1(np.log1p(-np.clip(probabilities, 0.0, 1.0 - 1e-12)).sum(axis=1))
 
 
-def cv_roc_auc(labels: np.ndarray, scores: np.ndarray, subject_ids: np.ndarray) -> Optional[float]:
+def cv_roc_auc(
+    labels: np.ndarray, scores: np.ndarray, subject_ids: np.ndarray, validation_ids: Optional[np.ndarray] = None
+) -> Optional[float]:
     """
     The mean AUROC over the folds that the linear probe picks C with, to compare with its cv_roc_auc.
 
     The folds depend on the subjects and their labels only, so the features folder of the probe's
-    training split gives the probe's folds. None when the folds cannot be made or one has a single class.
+    training split gives the probe's folds. With validation_ids, the AUROC of these subjects. None when the folds cannot be made or one has a single class.
     """
     from sklearn.metrics import roc_auc_score
 
@@ -533,7 +536,7 @@ def cv_roc_auc(labels: np.ndarray, scores: np.ndarray, subject_ids: np.ndarray) 
     labels = np.asarray(labels).astype(int)
     # an empty namespace: the default folds and seed of the probe
     try:
-        folds = cv_folds(labels, subject_ids, argparse.Namespace())
+        folds = cv_folds(labels, subject_ids, argparse.Namespace(), validation_ids)
     except ValueError:  # fewer subjects or samples of a class than folds
         return None
     if any(labels[test].min() == labels[test].max() for _, test in folds):
@@ -797,6 +800,8 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
     if outcome:
         probabilities_of_outcome = np.concatenate(outcome_probabilities)
         labels_of_outcome = np.concatenate(outcome_labels)
+        subjects = np.concatenate(outcome_subjects)
+        validation_ids = read_validation_ids(args.validation_dataset_path) if args.validation_dataset_path else None
         combined = combine_probabilities(probabilities_of_outcome, args.combine, args.num_trials, args.seed)
         sampled_events = None
         if args.combine == "sampled" and probabilities_of_outcome.shape[1] > 1:
@@ -819,7 +824,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
             "window_days": window_name(outcome_window),
             "combine": args.combine if len(outcome) > 1 else "single task",
             "zero_shot": evaluate_predictions(labels_of_outcome, combined),
-            "zero_shot_cv_roc_auc": cv_roc_auc(labels_of_outcome, combined, np.concatenate(outcome_subjects)),
+            "zero_shot_cv_roc_auc": cv_roc_auc(labels_of_outcome, combined, subjects, validation_ids),
             "num_trials": args.num_trials if args.combine == "sampled" and len(outcome) > 1 else None,
             "zero_shot_by_mean_events": (
                 evaluate_predictions(labels_of_outcome, sampled_events, is_probability=False) if sampled_events is not None else None
@@ -834,6 +839,11 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
                 args.baseline_train_features, args.label_column,
                 np.concatenate(outcome_features), labels_of_outcome, args.baseline_max_rows,
                 hidden_size=config.n_embd,
+            )
+        if validation_ids is not None and outcome_metrics["zero_shot_cv_roc_auc"] is not None:
+            held_out = np.isin(subjects, validation_ids)
+            outcome_metrics["validation"] = validation_summary(
+                labels_of_outcome[held_out], combined[held_out], subjects[held_out]
             )
         metrics["outcome"] = outcome_metrics
     with open(os.path.join(args.output_dir, "metrics.json"), "w") as f:
@@ -864,6 +874,7 @@ def create_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--combine", choices=["independent_or", "max", "sampled"], default="independent_or", help="How the probabilities of several outcome concepts become the probability of any of them. sampled draws every task as an independent yes/no over --num_trials trials and adds up the events: it estimates the same value as independent_or, with sampling noise")
     parser.add_argument("--num_trials", type=int, default=100, help="With --combine sampled: the number of trials")
     parser.add_argument("--seed", type=int, default=0, help="With --combine sampled: the random seed")
+    parser.add_argument("--validation_dataset_path", default=None, help="The tokenized dataset of pretraining: zero_shot_cv_roc_auc is then the AUROC of the patients of its validation split, as in the linear probe with the same option. Give the features of the training split, which has these patients")
     parser.add_argument("--baseline_train_features", default=None, help="Features of the training split: a logistic regression is fitted on their global state (what the head reads) and evaluated on the same rows, to compare with the zero-shot result")
     parser.add_argument("--baseline_max_rows", type=int, default=200_000, help="Rows of the training features used by the baseline")
     parser.add_argument("--batch_size", type=int, default=4096)

@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import polars as pl
 import pyarrow.dataset as pa_dataset
-from sklearn.linear_model import LogisticRegressionCV
+from sklearn.linear_model import LogisticRegression, LogisticRegressionCV
 from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.metrics import auc, precision_recall_curve, roc_auc_score
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
@@ -32,8 +32,32 @@ DEFAULT_CV_FOLDS = 5
 BLOCKWISE = "blockwise"
 
 
+def read_validation_ids(tokenized_dataset_path: str) -> np.ndarray:
+    """The patients that pretraining held out: those of the validation split of its tokenized dataset."""
+    from datasets import load_from_disk
+
+    return np.asarray(load_from_disk(tokenized_dataset_path)["validation"].unique("person_id"))
+
+
+def validation_summary(labels: np.ndarray, scores: np.ndarray, subject_ids: np.ndarray) -> Dict[str, Any]:
+    """The size of a validation set and the 95% interval of its ROC-AUC, from 1000 resamples of its subjects."""
+    _, subjects = np.unique(subject_ids, return_inverse=True)
+    num_subjects = subjects.max() + 1
+    rng = np.random.default_rng(DEFAULT_SEED)
+    roc_aucs = []
+    for _ in range(1000):
+        weights = np.bincount(rng.integers(0, num_subjects, num_subjects), minlength=num_subjects)[subjects]
+        if weights[labels == 1].any() and weights[labels == 0].any():
+            roc_aucs.append(roc_auc_score(labels, scores, sample_weight=weights))
+    return {
+        "num_samples": len(labels),
+        "num_positives": int(np.sum(labels)),
+        "roc_auc_95_ci": np.percentile(roc_aucs, [2.5, 97.5]).tolist(),
+    }
+
+
 def cv_folds(
-    labels: np.ndarray, subject_ids: np.ndarray, args
+    labels: np.ndarray, subject_ids: np.ndarray, args, validation_ids: Optional[np.ndarray] = None
 ) -> Union[int, List[Tuple[np.ndarray, np.ndarray]]]:
     """
     The folds that LogisticRegressionCV picks C with.
@@ -42,7 +66,14 @@ def cv_folds(
     have several prediction times of the same subject, and folds that split them score C on subjects the model was
     fit on, which favours a weak penalty. With --disable_group_cv_by_subject, the number of folds, which
     LogisticRegressionCV turns into an unshuffled StratifiedKFold, as the earlier results were trained.
+
+    With validation_ids there is a single fold: fit on the other subjects, score on these.
     """
+    if validation_ids is not None:
+        held_out = np.isin(subject_ids, validation_ids)
+        if len(np.unique(labels[held_out])) < 2:
+            raise ValueError(f"The {held_out.sum()} samples of validation patients do not have both labels")
+        return [(np.flatnonzero(~held_out), np.flatnonzero(held_out))]
     n_folds = getattr(args, "cv_folds", None) or DEFAULT_CV_FOLDS
     if getattr(args, "disable_group_cv_by_subject", False):
         return n_folds
@@ -277,7 +308,7 @@ def train_feature_set(
             feature_train, feature_processor, data["train_vectors"], columns
         )
         folds = cv_folds(
-            train_dataset["boolean_value"], train_dataset["subject_id"], args
+            train_dataset["boolean_value"], train_dataset["subject_id"], args, data["validation_ids"]
         )
         model, best_scales, cv_by_scales = None, {}, {}
         # one combination without scales when the set is not the blockwise one
@@ -305,6 +336,15 @@ def train_feature_set(
             # the scales are part of the model: the test features are scaled the same way
             model.block_scales_ = best_scales
             model.cv_roc_auc_by_scales_ = cv_by_scales
+        if data["validation_ids"] is not None:
+            # model is refit on all the subjects: score the validation ones with the fit that did not see them
+            fit, held_out = folds[0]
+            features = scale_blocks(train_dataset["features"], block_columns, best_scales)
+            labels, subject_ids = train_dataset["boolean_value"], train_dataset["subject_id"]
+            candidate = LogisticRegression(C=model.C_[0], max_iter=1000).fit(features[fit], labels[fit])
+            model.validation_ = validation_summary(
+                labels[held_out], candidate.decision_function(features[held_out]), subject_ids[held_out]
+            )
         with open(logistic_model_file, "wb") as f:
             pickle.dump(model, f)
 
@@ -345,6 +385,8 @@ def train_feature_set(
         "C": float(model.C_[0]),
         "cv": "stratified" if getattr(args, "disable_group_cv_by_subject", False) else "grouped by subject",
     }
+    if data["validation_ids"] is not None:
+        metrics.update({"cv": "validation patients of pretraining", "validation": model.validation_})
     if block_scales:
         metrics.update({f"{block}_scale": scale for block, scale in model.block_scales_.items()})
         metrics["cv_roc_auc_by_scales"] = model.cv_roc_auc_by_scales_
@@ -422,12 +464,14 @@ def main(args):
     seed = getattr(args, "seed", DEFAULT_SEED)
     feature_train = order_samples(feature_train, seed)
     feature_test = order_samples(feature_test, seed)
+    validation_path = getattr(args, "validation_dataset_path", None)
     data = {
         "feature_train": feature_train,
         "feature_test": feature_test,
         # stacked once for all the feature sets, which only differ in the columns that they use
         "train_vectors": stack_features(feature_train),
         "test_vectors": stack_features(feature_test),
+        "validation_ids": read_validation_ids(validation_path) if validation_path else None,
     }
     for name, columns in pending.items():
         train_feature_set(args, name, columns, data, features_data_dir, output_dir)
@@ -479,6 +523,12 @@ if __name__ == "__main__":
         type=int,
         default=DEFAULT_CV_FOLDS,
         help=f"The number of cross-validation folds that C is picked with (default: {DEFAULT_CV_FOLDS})",
+    )
+    parser.add_argument(
+        "--validation_dataset_path",
+        help="Pick C, and the block scales, on the patients that pretraining held out instead of with "
+        "cross-validation: the tokenized dataset of pretraining, whose validation split names them. The model is "
+        "then fit on all the training samples. Use another --output_dir than for the cross-validated results",
     )
     parser.add_argument(
         "--num_cs",

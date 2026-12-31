@@ -47,6 +47,9 @@ usage() {
     echo "                                 the global ones when there are task features (which keep a weight of 1),"
     echo "                                 are tried at every combination of these scales, comma separated"
     echo "                                 (default: 0,0.25,0.5,1; none to turn it off)"
+    echo "  --use_validation_patients      Pick C and the block scales on the patients that pretraining held out (the"
+    echo "                                 validation split of --tokenized_full_dataset_path) instead of with"
+    echo "                                 cross-validation. The results go to <cohort>/<model_name>/validation/"
     echo "  --add_random_token             Enable adding random token (disabled by default)"
     echo "  --disable_include_demographics Drop the demographic prompt when a patient is cut to the context"
     echo "                                 window (by default the prompt is kept)"
@@ -90,6 +93,7 @@ FEATURE_SETS=""
 MOTOR_TASK_FEATURES=""
 LOCAL_BLOCK_SCALES="0,0.25,0.5,1"
 SKIP_FEATURE_EXTRACTION="false"
+USE_VALIDATION_PATIENTS="false"
 ADD_RANDOM_TOKEN="false"
 INCLUDE_DEMOGRAPHICS="true"
 REFRESH_PROCESSED_DATASET="false"
@@ -166,6 +170,9 @@ for arg in "$@"; do
             ;;
         --local_block_scales=*)
             LOCAL_BLOCK_SCALES="${arg#*=}"
+            ;;
+        --use_validation_patients)
+            USE_VALIDATION_PATIENTS="true"
             ;;
         --add_random_token)
             ADD_RANDOM_TOKEN="true"
@@ -346,6 +353,18 @@ for feature_set in $FEATURE_SETS_ARGS; do
     fi
 done
 
+# The results of the validation patients are kept apart from the cross-validated ones
+RESULTS_SUBDIR=""
+VALIDATION_DATASET_PATH=""
+if [ "$USE_VALIDATION_PATIENTS" = "true" ]; then
+    if [ -z "$TOKENIZED_FULL_DATASET_PATH" ]; then
+        echo "Error: --use_validation_patients needs --tokenized_full_dataset_path"
+        exit 1
+    fi
+    RESULTS_SUBDIR="/validation"
+    VALIDATION_DATASET_PATH="$TOKENIZED_FULL_DATASET_PATH"
+fi
+
 # The result folders of the feature sets that were asked for, one per line, in <output_dir>. The extracted features
 # (concatenated, or the global features when they are alone) are written to logistic/, the global, the task and the
 # local features in them to logistic_global/, logistic_task/ and logistic_local/. feature_info.json, which the
@@ -392,7 +411,7 @@ required_result_dirs() {
 # Succeeds when every result folder that is required has its metrics
 results_complete() {
     for result_dir in $(required_result_dirs "$1"); do
-        if [ ! -f "$1/$result_dir/metrics.json" ]; then
+        if [ ! -f "$1$RESULTS_SUBDIR/$result_dir/metrics.json" ]; then
             return 1
         fi
     done
@@ -432,6 +451,7 @@ log "  --disable_combine_global_local=$DISABLE_COMBINE_GLOBAL_LOCAL"
 log "  --motor_task_features=$MOTOR_TASK_FEATURES"
 log "  --feature_sets=${FEATURE_SETS:-all}"
 log "  --local_block_scales=$LOCAL_BLOCK_SCALES"
+log "  --use_validation_patients=$USE_VALIDATION_PATIENTS"
 log "  --add_random_token=$ADD_RANDOM_TOKEN"
 log "  --include_demographics=$INCLUDE_DEMOGRAPHICS"
 log "  --preprocessing_batch_size=$PREPROCESSING_BATCH_SIZE"
@@ -507,7 +527,7 @@ while read -r cohort_name; do
     if results_complete "$output_dir"; then
         log "Skipping cohort $cohort_name: results already exist in $output_dir"
         for result_dir in $(required_result_dirs "$output_dir"); do
-            log "$result_dir: $(cat "$output_dir/$result_dir/metrics.json")"
+            log "$result_dir: $(cat "$output_dir$RESULTS_SUBDIR/$result_dir/metrics.json")"
         done
         continue
     fi
@@ -646,12 +666,14 @@ while read -r cohort_name; do
         BLOCKWISE_ARGS="--local_block_scales $LOCAL_BLOCK_SCALES_ARGS"
     fi
     log "Starting model training for $cohort_name..."
-    log "Command: python -u -m cehrgpt.tools.linear_prob.train_with_cehrgpt_features --features_data_dir $output_dir --output_dir $output_dir --report_to $REPORT_TO --feature_sets ${FEATURE_SETS_ARGS:-all} $BLOCKWISE_ARGS"
+    log "Command: python -u -m cehrgpt.tools.linear_prob.train_with_cehrgpt_features --features_data_dir $output_dir --output_dir $output_dir$RESULTS_SUBDIR --report_to $REPORT_TO --feature_sets ${FEATURE_SETS_ARGS:-all} $BLOCKWISE_ARGS ${VALIDATION_DATASET_PATH:+--validation_dataset_path $VALIDATION_DATASET_PATH}"
 
     # shellcheck disable=SC2086 -- the feature sets and the scales are separate words
     python -u -m cehrgpt.tools.linear_prob.train_with_cehrgpt_features \
         --features_data_dir "$output_dir" \
-        --output_dir "$output_dir" \
+        --output_dir "$output_dir$RESULTS_SUBDIR" \
+        ${VALIDATION_DATASET_PATH:+--validation_dataset_path "$VALIDATION_DATASET_PATH"} \
+        ${VALIDATION_DATASET_PATH:+--wandb_run_name "$cohort_name/$MODEL_NAME/validation" --wandb_group "$MODEL_NAME"} \
         --report_to "$REPORT_TO" \
         --feature_sets ${FEATURE_SETS_ARGS:-all} $BLOCKWISE_ARGS \
         >> "$cohort_log" 2>&1
@@ -667,8 +689,8 @@ while read -r cohort_name; do
     for result_dir in $(required_result_dirs "$output_dir"); do
         log "Running meds-evaluation for logistic regression ($result_dir) for $cohort_name..."
         evaluation_output=$("$SCRIPT_DIR/run_meds_evaluation.sh" \
-            --output_dir="$output_dir/$result_dir/" \
-            "$output_dir/$result_dir/test_predictions" 2>&1)
+            --output_dir="$output_dir$RESULTS_SUBDIR/$result_dir/" \
+            "$output_dir$RESULTS_SUBDIR/$result_dir/test_predictions" 2>&1)
         evaluation_status=$?
         echo "$evaluation_output" >> "$cohort_log"
         if [ $evaluation_status -ne 0 ]; then
