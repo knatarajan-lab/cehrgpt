@@ -180,6 +180,7 @@ class CEHRGPTConfig(PretrainedConfig):
         use_pretrained_embeddings=False,
         n_pretrained_embeddings_layers=2,
         tie_pretrained_embeddings=False,
+        tie_motor_task_embeddings=False,
         pretrained_embedding_dim=768,
         pretrained_token_ids: List[int] = None,
         next_token_prediction_loss_weight=1.0,
@@ -343,6 +344,7 @@ class CEHRGPTConfig(PretrainedConfig):
         self.pretrained_token_ids = pretrained_token_ids
         self.n_pretrained_embeddings_layers = n_pretrained_embeddings_layers
         self.tie_pretrained_embeddings = tie_pretrained_embeddings
+        self.tie_motor_task_embeddings = tie_motor_task_embeddings
         # self.tie_word_embeddings = not use_pretrained_embeddings
 
         self.lab_token_penalty = lab_token_penalty
