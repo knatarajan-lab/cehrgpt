@@ -20,6 +20,7 @@ from cehrgpt.tools.linear_prob.feature_io import (
     FEATURE_SETS,
     GLOBAL,
     LOCAL,
+    TASK,
     read_feature_info,
     resolve_feature_sets,
 )
@@ -27,7 +28,7 @@ from cehrgpt.tools.linear_prob.feature_io import (
 
 DEFAULT_SEED = 42
 DEFAULT_CV_FOLDS = 5
-# The feature set that weighs the task and the local features against the global ones (see train_feature_set)
+# The feature set that weighs the others against the task features, or the global ones without them (train_feature_set)
 BLOCKWISE = "blockwise"
 
 
@@ -223,10 +224,11 @@ def train_feature_set(
     Train and test the logistic regression on one feature set: columns of each feature vector, or all of it (None)
     for the vectors as they were saved, which keep the paths of a single model.
 
-    With block_scales (the blockwise set), each of block_columns (the task and the local features, or one of them) in
-    the standardized vectors is multiplied by one of the scales, and of all the combinations the one whose best C has
-    the highest cross-validated ROC-AUC is kept. Multiplying a block by a is the same as an L2 penalty 1/a**2 times
-    stronger on it than on the global features, so this gives every block its own penalty; 0 leaves the block out.
+    With block_scales (the blockwise set), each of block_columns (the global and the local features next to the task
+    ones, or the local features next to the global ones) in the standardized vectors is multiplied by one of the
+    scales, and of all the combinations the one whose best C has the highest cross-validated ROC-AUC is kept.
+    Multiplying a block by a is the same as an L2 penalty 1/a**2 times stronger on it than on the features without a
+    scale, so this gives every block its own penalty; 0 leaves the block out.
     """
     as_saved = columns is None and not block_scales
     feature_train, feature_test = data["feature_train"], data["feature_test"]
@@ -404,8 +406,9 @@ def main(args):
     block_scales = getattr(args, "local_block_scales", None)
     block_columns = None
     if block_scales:
-        # the blocks next to the global features; an error when the vectors are the global features alone
-        blocks = [name for name in (info["layout"] if info else []) if name != GLOBAL] or [LOCAL]
+        # the task features keep a weight of 1, or the global ones without them; an error for the global ones alone
+        layout = info["layout"] if info else []
+        blocks = [name for name in layout if name != (TASK if TASK in layout else GLOBAL)] or [LOCAL]
         block_columns = resolve_feature_sets(blocks, num_features, info, getattr(args, "hidden_size", None))
     blockwise_dir = variant_paths(output_dir, BLOCKWISE, False)[1]
     train_blockwise = bool(block_scales) and not (blockwise_dir / "metrics.json").exists()
@@ -488,9 +491,9 @@ if __name__ == "__main__":
         nargs="+",
         type=float,
         help="Also train the blockwise model, written to logistic_blockwise/: the standardized local features, and the "
-        "task features when they were extracted, are each multiplied by one of these scales (e.g. 0 0.25 0.5 1) and "
-        "the combination with the best cross-validated ROC-AUC is kept, which gives every block its own L2 penalty. "
-        "All 0 is the global features alone and all 1 the concatenated ones",
+        "global features when the task features were extracted, are each multiplied by one of these scales (e.g. "
+        "0 0.25 0.5 1) and the combination with the best cross-validated ROC-AUC is kept, which gives every block its "
+        "own L2 penalty. All 0 is the task features alone (the global ones without them), all 1 the concatenated ones",
     )
     parser.add_argument(
         "--hidden_size",

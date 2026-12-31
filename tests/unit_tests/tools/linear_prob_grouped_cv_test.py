@@ -83,6 +83,22 @@ class BlockwiseTest(unittest.TestCase):
             places=6,
         )
 
+    def test_the_task_features_keep_their_weight_and_the_others_are_scaled(self):
+        # [global | task | local], and only the task features tell the label
+        task = slice(HIDDEN, 2 * HIDDEN)
+        write_split(self.root, "train", 400, 0, 3 * HIDDEN, task)
+        write_split(self.root, "test", 300, 1, 3 * HIDDEN, task)
+        write_feature_info(self.root, 3 * HIDDEN, True, False, motor_tasks=["1"], task_size=HIDDEN)
+        train.main(make_args(self.root, feature_sets=["task"], local_block_scales=[0.0]))
+        with open(self.root / "logistic_blockwise" / "model.pickle", "rb") as f:
+            model = pickle.load(f)
+        self.assertEqual(model.block_scales_, {"global": 0.0, "local": 0.0})
+        self.assertTrue(np.all(model.coef_[0, task] != 0))
+        np.testing.assert_allclose(np.delete(model.coef_[0], task), 0.0)
+        metrics = metrics_of(self.root, "logistic_blockwise")
+        self.assertGreater(metrics["roc_auc"], 0.9)
+        self.assertAlmostEqual(metrics["roc_auc"], metrics_of(self.root, "logistic_task")["roc_auc"], places=6)
+
     def test_blockwise_needs_combined_features(self):
         write_split(self.root, "train", 100, 0, HIDDEN, slice(0, HIDDEN))
         write_split(self.root, "test", 100, 1, HIDDEN, slice(0, HIDDEN))
