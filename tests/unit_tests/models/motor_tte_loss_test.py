@@ -1,4 +1,5 @@
 import math
+import tempfile
 import unittest
 
 import torch
@@ -158,6 +159,19 @@ class MotorNllLossGuardrailTest(unittest.TestCase):
         config = build_model(motor_max_log2_cumulative_hazard=8.0).config
         restored = CEHRGPTConfig.from_dict(config.to_dict())
         self.assertEqual(restored.motor_max_log2_cumulative_hazard, 8.0)
+
+
+class MotorTaskPrevalenceBiasTest(unittest.TestCase):
+    def test_a_new_model_starts_at_the_task_rates_and_a_loaded_one_keeps_its_bias(self):
+        rates = [2.0 ** -(i + 1) for i in range(MOTOR_VOCAB)]
+        model = build_model(motor_task_prevalence_rates=rates)
+        bias = model.motor_tte.task_layer.bias
+        self.assertEqual(bias.tolist(), [-(i + 1.0) for i in range(MOTOR_VOCAB)])
+        bias.data += 0.5
+        with tempfile.TemporaryDirectory() as folder:
+            model.save_pretrained(folder)
+            loaded = CEHRGPT2LMHeadModel.from_pretrained(folder)
+        self.assertEqual(loaded.motor_tte.task_layer.bias.tolist(), bias.tolist())
 
 
 class MotorHeadOnDecoderTest(unittest.TestCase):
