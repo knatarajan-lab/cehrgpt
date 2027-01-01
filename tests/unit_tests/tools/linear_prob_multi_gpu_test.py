@@ -245,10 +245,12 @@ def test_main_pins_a_single_requested_gpu(monkeypatch):
     args.gpu_ids = "1"
     monkeypatch.setattr(cf, "resolve_gpu_ids", lambda ids: ["5"])
     monkeypatch.setattr(cf.torch.cuda, "is_available", mock.Mock(side_effect=StopMain))
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "unset-by-test")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,5")
+    set_device = mock.Mock()
+    monkeypatch.setattr(cf.torch.cuda, "set_device", set_device)
     with pytest.raises(StopMain):
         cf.main()
-    assert os.environ["CUDA_VISIBLE_DEVICES"] == "5"
+    set_device.assert_called_once_with(1)
 
 
 def test_main_in_a_shard_worker_never_spawns_workers(monkeypatch):

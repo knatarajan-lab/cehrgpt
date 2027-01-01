@@ -28,7 +28,7 @@ from cehrgpt.models.hf_cehrgpt import CEHRGPT2LMHeadModel
 from cehrgpt.models.special_tokens import LINEAR_PROB_TOKEN, RANDOM_TOKEN
 from cehrgpt.runners.data_utils import get_torch_dtype
 from cehrgpt.runners.gpt_runner_util import parse_runner_args
-from cehrgpt.runners.multi_gpu_util import resolve_gpu_ids
+from cehrgpt.runners.multi_gpu_util import resolve_gpu_ids, select_gpu
 from cehrgpt.tokenization.tokenization_cehrgpt import CehrGptTokenizer
 from cehrgpt.tools.linear_prob.compute_cehrgpt_features import (
     _load_or_create_prepared_dataset,
@@ -237,8 +237,7 @@ def run(explainer: Explainer) -> None:
     method = explainer.name
     cehrgpt_args, data_args, model_args, training_args = parse_runner_args()
     if cehrgpt_args.gpu_ids:
-        # CUDA has not been initialized yet, so this pins the first of the requested GPUs
-        os.environ["CUDA_VISIBLE_DEVICES"] = resolve_gpu_ids(cehrgpt_args.gpu_ids)[0]
+        select_gpu(resolve_gpu_ids(cehrgpt_args.gpu_ids)[0])
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     target = cehrgpt_args.explain_target
     output_folder = Path(training_args.output_dir) / f"{method}_{target}"

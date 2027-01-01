@@ -55,6 +55,7 @@ from cehrgpt.runners.multi_gpu_util import (
     expand_gpu_workers,
     resolve_gpu_ids,
     run_workers,
+    select_gpu,
     strip_cli_option,
 )
 from cehrgpt.tools.linear_prob.feature_io import (
@@ -427,8 +428,7 @@ def main():
             if exit_code:
                 sys.exit(exit_code)
             return
-        # CUDA has not been initialized yet, so this pins the single requested GPU
-        os.environ["CUDA_VISIBLE_DEVICES"] = cuda_devices[0]
+        select_gpu(cuda_devices[0])
     if torch.cuda.is_available():
         device = torch.device("cuda")
     else:

@@ -44,6 +44,17 @@ def resolve_gpu_ids(gpu_ids: str) -> List[str]:
     return [visible_ids[_] if visible_ids is not None else str(_) for _ in indices]
 
 
+def select_gpu(cuda_device: str) -> None:
+    """
+    Make one of the resolve_gpu_ids values the GPU that torch.device("cuda") stands for.
+
+    TrainingArguments initializes CUDA, after which setting CUDA_VISIBLE_DEVICES has no effect.
+    """
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    visible_ids = [_.strip() for _ in visible.split(",") if _.strip()] if visible else None
+    torch.cuda.set_device(visible_ids.index(cuda_device) if visible_ids else int(cuda_device))
+
+
 def expand_gpu_workers(gpu_ids: Sequence[str], workers_per_gpu: int) -> List[str]:
     """
     One CUDA_VISIBLE_DEVICES value per worker, interleaved across GPUs.
