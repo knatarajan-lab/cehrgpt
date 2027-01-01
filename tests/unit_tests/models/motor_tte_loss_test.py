@@ -1,4 +1,5 @@
 import math
+import tempfile
 import unittest
 
 import torch
@@ -195,6 +196,19 @@ class MotorTaskEmbeddingLossTest(unittest.TestCase):
         self.assertAlmostEqual(loss, mean_loss(sampled), places=4)
 
 
+class MotorTaskPrevalenceBiasTest(unittest.TestCase):
+    def test_a_new_model_starts_at_the_task_rates_and_a_loaded_one_keeps_its_bias(self):
+        rates = [2.0 ** -(i + 1) for i in range(MOTOR_VOCAB)]
+        model = build_model(motor_task_prevalence_rates=rates)
+        bias = model.motor_tte.task_layer.bias
+        self.assertEqual(bias.tolist(), [-(i + 1.0) for i in range(MOTOR_VOCAB)])
+        bias.data += 0.5
+        with tempfile.TemporaryDirectory() as folder:
+            model.save_pretrained(folder)
+            loaded = CEHRGPT2LMHeadModel.from_pretrained(folder)
+        self.assertEqual(loaded.motor_tte.task_layer.bias.tolist(), bias.tolist())
+
+
 class MotorHeadOnDecoderTest(unittest.TestCase):
     def test_motor_loss_reads_the_final_hidden_state(self):
         model = build_model(motor_head_on_decoder=True).eval()
@@ -217,3 +231,33 @@ class MotorHeadOnDecoderTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TiedMotorTaskEmbeddingsTest(unittest.TestCase):
+    def test_a_tied_task_weight_is_the_projection_of_its_embedding(self):
+        import tempfile
+
+        import numpy as np
+
+        model = build_model(tie_motor_task_embeddings=True, pretrained_embedding_dim=6)
+        head = model.motor_tte
+        vectors = np.random.RandomState(0).randn(2, 6).astype(np.float32)
+        head.set_pretrained_task_embeddings([1, 5], vectors)
+        weights = head.task_weights()
+        # by hand: the tied rows are embedding @ projection, the others the learned rows
+        expected = torch.tensor(vectors) @ head.task_proj.weight.T
+        self.assertTrue(torch.allclose(weights[[1, 5]], expected, atol=1e-6))
+        others = [0, 2, 3, 4, 6, 7]
+        self.assertTrue(torch.equal(weights[others], head.task_layer.weight[others]))
+        x = torch.randn(3, N_EMBD)
+        hidden = head.norm(head.final_layer(x).reshape(3, len(TIME_BINS) - 1, N_EMBD))
+        by_hand = hidden @ weights.T + head.task_layer.bias + head.task_time_bias
+        self.assertTrue(torch.allclose(head(x), by_hand, atol=1e-6))
+        # the gradient reaches the projection, not the embeddings; a saved model has the same hazards
+        head(x).sum().backward()
+        self.assertIsNotNone(head.task_proj.weight.grad)
+        self.assertIsNone(head.pretrained_task_embeddings.weight.grad)
+        with tempfile.TemporaryDirectory() as folder:
+            model.save_pretrained(folder)
+            loaded = CEHRGPT2LMHeadModel.from_pretrained(folder).motor_tte
+        self.assertTrue(torch.allclose(loaded(x), head(x), atol=1e-6))

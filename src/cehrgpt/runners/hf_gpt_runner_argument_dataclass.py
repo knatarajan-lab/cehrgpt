@@ -285,6 +285,13 @@ class CehrGPTArguments:
             "(the projected pretrained embedding where it has one), as in a model with tied weights."
         },
     )
+    tie_motor_task_embeddings: Optional[bool] = dataclasses.field(
+        default=False,
+        metadata={
+            "help": "The MOTOR head's weight of a task is a linear projection of the pretrained embedding of the "
+            "task's concept (pretrained_embedding_path), where it has one, instead of a learned vector."
+        },
+    )
     meds_visit_rules_file: Optional[str] = dataclasses.field(
         default=None,
         metadata={

@@ -120,6 +120,21 @@ def get_pretrained_embeddings(
     return tokenizer.encode(concepts), vectors
 
 
+def get_pretrained_motor_task_embeddings(
+    tokenizer: CehrGptTokenizer, cehrgpt_args: CehrGPTArguments
+) -> Tuple[List[int], np.ndarray]:
+    """The MOTOR task ids whose concept has a vector in pretrained_embedding_path, and their vectors."""
+    source = PretrainedEmbeddings(cehrgpt_args.pretrained_embedding_path)
+    rows = source.reverse_concept_id_map if source.exists else {}
+    codes = [code for code in tokenizer._motor_time_to_event_codes if code in rows]
+    if not codes:
+        raise ValueError(
+            "tie_motor_task_embeddings: no MOTOR task has a vector in pretrained_embedding_path"
+        )
+    vectors = source.pretrained_embeddings[[rows[code] for code in codes]]
+    return [tokenizer.get_motor_token_id(code) for code in codes], vectors
+
+
 def load_concept_names_and_ontology(
     data_args: DataTrainingArguments,
     cehrgpt_args: CehrGPTArguments,
@@ -304,6 +319,7 @@ def load_and_create_model(
             entropy_penalty_alpha=cehrgpt_args.entropy_penalty_alpha,
             n_pretrained_embeddings_layers=cehrgpt_args.n_pretrained_embeddings_layers,
             tie_pretrained_embeddings=cehrgpt_args.tie_pretrained_embeddings,
+            tie_motor_task_embeddings=cehrgpt_args.tie_motor_task_embeddings,
             use_pretrained_embeddings=len(pretrained_token_ids) > 0,
             pretrained_embedding_dim=pretrained_embedding_dim,
             apply_rotary=cehrgpt_args.apply_rotary,
@@ -786,6 +802,7 @@ def main():
                 "motor_task_embedding",
                 "motor_task_embedding_size",
                 "linear_prob_n_layer",
+                "tie_motor_task_embeddings",
             ):
                 requested, loaded = getattr(cehrgpt_args, name), getattr(model.config, name)
                 if requested != loaded:
@@ -814,6 +831,11 @@ def main():
                 cehrgpt_args.motor_time_to_event_weight,
             )
         model.update_motor_tte_vocab_size(cehrgpt_tokenizer.motor_tte_vocab_size)
+        # A new tied head gets the vectors of its tasks; a loaded one carries them
+        if model.config.tie_motor_task_embeddings and not model.motor_tte.task_is_pretrained.any():
+            task_ids, vectors = get_pretrained_motor_task_embeddings(cehrgpt_tokenizer, cehrgpt_args)
+            model.motor_tte.set_pretrained_task_embeddings(task_ids, vectors)
+            LOG.info("%s of the %s MOTOR tasks have a tied weight", len(task_ids), model.config.motor_tte_vocab_size)
 
         if cehrgpt_args.freeze_cehrgpt_generation_model:
             for param in model.cehrgpt.parameters():

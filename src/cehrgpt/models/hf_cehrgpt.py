@@ -333,6 +333,7 @@ class MotorTaskHead(nn.Module):
         motor_num_time_pieces,
         task_prevalence_rates=None,
         eps=1e-6,
+        pretrained_task_dim=None,
     ):
         super(MotorTaskHead, self).__init__()
         self.input_dim = input_dim
@@ -349,6 +350,32 @@ class MotorTaskHead(nn.Module):
         self.task_time_bias = nn.Parameter(
             torch.zeros(1, self.motor_num_time_pieces, motor_tte_vocab_size)
         )
+        # With tie_motor_task_embeddings, the weight of a task that has a pretrained embedding is its projection
+        self.task_proj = None
+        if pretrained_task_dim:
+            self.pretrained_task_embeddings = nn.Embedding(
+                motor_tte_vocab_size, pretrained_task_dim
+            )
+            self.pretrained_task_embeddings.weight.requires_grad = False
+            self.task_proj = nn.Linear(pretrained_task_dim, input_dim, bias=False)
+            self.register_buffer(
+                "task_is_pretrained", torch.zeros(motor_tte_vocab_size, dtype=torch.bool)
+            )
+
+    def set_pretrained_task_embeddings(self, task_ids, pretrained_embeddings):
+        weight = self.pretrained_task_embeddings.weight
+        weight.data[task_ids] = torch.tensor(
+            np.asarray(pretrained_embeddings), dtype=weight.dtype, device=weight.device
+        )
+        self.task_is_pretrained[task_ids] = True
+
+    def task_weights(self) -> torch.Tensor:
+        """The weight of every task, (motor_tte_vocab_size, input_dim)."""
+        weight = self.task_layer.weight
+        if self.task_proj is None:
+            return weight
+        tied = self.task_proj(self.pretrained_task_embeddings.weight).to(weight.dtype)
+        return torch.where(self.task_is_pretrained[:, None], tied, weight)
 
     def reset_task_bias(self):
         if self.task_prevalence_rates is not None:
@@ -365,7 +392,7 @@ class MotorTaskHead(nn.Module):
         )
         x = self.norm(x)
         x = (
-            f.linear(x, self.task_layer.weight[tasks], self.task_layer.bias[tasks])
+            f.linear(x, self.task_weights()[tasks], self.task_layer.bias[tasks])
             + self.task_time_bias[:, :, tasks]
         )
         # lambda_p = f.softplus(x)
@@ -409,7 +436,7 @@ class MotorTaskEmbeddingHead(MotorTaskHead):
     def embed(self, x, tasks=slice(None)):
         """The embedding of each patient for each task, (rows, tasks, embedding_size)."""
         patient = self.norm(self.patient_layer(x))
-        task = self.task_norm(self.task_layer.weight[tasks])
+        task = self.task_norm(self.task_weights()[tasks])
         return gelu_new(
             self.from_patient(patient)[:, None]
             + self.from_task(task)[None]
@@ -428,6 +455,9 @@ def build_motor_head(config) -> MotorTaskHead:
         motor_tte_vocab_size=config.motor_tte_vocab_size,
         motor_num_time_pieces=config.motor_num_time_pieces,
         task_prevalence_rates=config.motor_task_prevalence_rates,
+        pretrained_task_dim=(
+            config.pretrained_embedding_dim if config.tie_motor_task_embeddings else None
+        ),
     )
     if config.motor_task_embedding:
         return MotorTaskEmbeddingHead(
