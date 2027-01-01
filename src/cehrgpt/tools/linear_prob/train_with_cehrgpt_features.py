@@ -520,7 +520,7 @@ def main(args):
         train_feature_set(
             args, ZERO_SHOT, None, data, features_data_dir, output_dir,
             {**block_columns, ZERO_SHOT: slice(num_features, num_features + 1)},
-            {**{block: block_scales for block in block_columns}, ZERO_SHOT: [ZERO_SHOT_SCALE]},
+            {**{block: block_scales for block in block_columns}, ZERO_SHOT: [getattr(args, "zero_shot_scale", ZERO_SHOT_SCALE)]},
         )
 
 
@@ -596,6 +596,13 @@ if __name__ == "__main__":
         "logistic_zero_shot/: the outcome_scores.parquet of zero_shot_motor_predictions for the train and for the test "
         "features. The score is hardly penalized, and the global and the local features are each multiplied by one of "
         "--local_block_scales",
+    )
+    parser.add_argument(
+        "--zero_shot_scale",
+        type=float,
+        default=ZERO_SHOT_SCALE,
+        help="What the standardized zero-shot score is multiplied by: its L2 penalty is 1/scale**2 of that of an "
+        f"embedding with a scale of 1 (default: {ZERO_SHOT_SCALE})",
     )
     parser.add_argument(
         "--hidden_size",
