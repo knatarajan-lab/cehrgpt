@@ -41,6 +41,10 @@ usage() {
     echo "  --local_block_scales=LIST      Also train the blockwise model (logistic_blockwise/) on combined features: the"
     echo "                                 local features are tried at each of these scales, comma separated"
     echo "                                 (default: 0,0.25,0.5,1; none to turn it off)"
+    echo "  --zero_shot_tasks=FILE         Also train on the zero-shot score of the MOTOR head of --model_path next to the"
+    echo "                                 combined features (logistic_zero_shot/). One line per cohort: its name, the"
+    echo "                                 window in days and the outcome concepts, e.g. HTN 365 316866; the cohorts"
+    echo "                                 that are not in the file are trained without it"
     echo "  --add_random_token             Enable adding random token (disabled by default)"
     echo "  --disable_include_demographics Drop the demographic prompt when a patient is cut to the context"
     echo "                                 window (by default the prompt is kept)"
@@ -82,6 +86,7 @@ DISABLE_SAMPLE_PACKING="false"
 DISABLE_COMBINE_GLOBAL_LOCAL="false"
 FEATURE_SETS=""
 LOCAL_BLOCK_SCALES="0,0.25,0.5,1"
+ZERO_SHOT_TASKS=""
 SKIP_FEATURE_EXTRACTION="false"
 ADD_RANDOM_TOKEN="false"
 INCLUDE_DEMOGRAPHICS="true"
@@ -156,6 +161,9 @@ for arg in "$@"; do
             ;;
         --local_block_scales=*)
             LOCAL_BLOCK_SCALES="${arg#*=}"
+            ;;
+        --zero_shot_tasks=*)
+            ZERO_SHOT_TASKS="${arg#*=}"
             ;;
         --add_random_token)
             ADD_RANDOM_TOKEN="true"
@@ -336,6 +344,11 @@ for feature_set in $FEATURE_SETS_ARGS; do
     fi
 done
 
+if [ -n "$ZERO_SHOT_TASKS" ] && { [ ! -f "$ZERO_SHOT_TASKS" ] || [ ! -d "$MODEL_PATH" ] || [ -z "$LOCAL_BLOCK_SCALES_ARGS" ]; }; then
+    echo "Error: --zero_shot_tasks needs an existing file, --model_path and --local_block_scales"
+    exit 1
+fi
+
 # The result folders of the feature sets that were asked for, one per line, in <output_dir>. The extracted features
 # (concatenated, or the global features when they were not combined) are written to logistic/, the global and the
 # local features of combined features to logistic_global/ and logistic_local/. feature_info.json, which the
@@ -349,6 +362,7 @@ required_result_dirs() {
     # the blockwise model needs the combined features
     if [ -n "$LOCAL_BLOCK_SCALES_ARGS" ] && [ "$combined" = "true" ]; then
         echo "logistic_blockwise"
+        if [ -n "$ZERO_SHOT_TASK" ]; then echo "logistic_zero_shot"; fi
     fi
     if [ -z "$FEATURE_SETS_ARGS" ] || [ "$FEATURE_SETS_ARGS" = "all" ]; then
         echo "logistic"
@@ -415,6 +429,7 @@ log "  --disable_sample_packing=$DISABLE_SAMPLE_PACKING"
 log "  --disable_combine_global_local=$DISABLE_COMBINE_GLOBAL_LOCAL"
 log "  --feature_sets=${FEATURE_SETS:-all}"
 log "  --local_block_scales=$LOCAL_BLOCK_SCALES"
+log "  --zero_shot_tasks=$ZERO_SHOT_TASKS"
 log "  --add_random_token=$ADD_RANDOM_TOKEN"
 log "  --include_demographics=$INCLUDE_DEMOGRAPHICS"
 log "  --preprocessing_batch_size=$PREPROCESSING_BATCH_SIZE"
@@ -478,6 +493,11 @@ while read -r cohort_name; do
     # Remove trailing slash from OUTPUT_DIR if present, then add cohort_name
     cohort_dir="${OUTPUT_DIR%/}/$cohort_name"
     output_dir="$cohort_dir/$MODEL_NAME"
+    # The window and the concepts of this cohort, empty when it has no line in the file
+    ZERO_SHOT_TASK=""
+    if [ -n "$ZERO_SHOT_TASKS" ]; then
+        ZERO_SHOT_TASK=$(awk -v cohort="$cohort_name" '$1 == cohort { $1 = ""; print; exit }' "$ZERO_SHOT_TASKS")
+    fi
 
     # Check if the metrics of the feature sets exist to determine if cohort has already been processed
     if results_complete "$output_dir"; then
@@ -613,16 +633,18 @@ while read -r cohort_name; do
     # Step 2: Model training
     BLOCKWISE_ARGS=""
     if required_result_dirs "$output_dir" | grep -q logistic_blockwise; then
-        BLOCKWISE_ARGS="--local_block_scales $LOCAL_BLOCK_SCALES_ARGS"
+        BLOCKWISE_ARGS="--local_block_scales $LOCAL_BLOCK_SCALES_ARGS${ZERO_SHOT_TASK:+ --zero_shot_task$ZERO_SHOT_TASK}"
     fi
     log "Starting model training for $cohort_name..."
-    log "Command: python -u -m cehrgpt.tools.linear_prob.train_with_cehrgpt_features --features_data_dir $output_dir --output_dir $output_dir --report_to $REPORT_TO --feature_sets ${FEATURE_SETS_ARGS:-all} $BLOCKWISE_ARGS"
+    log "Command: python -u -m cehrgpt.tools.linear_prob.train_with_cehrgpt_features --features_data_dir $output_dir --output_dir $output_dir --report_to $REPORT_TO --model_path $MODEL_PATH --tokenizer_path $TOKENIZER_PATH --feature_sets ${FEATURE_SETS_ARGS:-all} $BLOCKWISE_ARGS"
 
     # shellcheck disable=SC2086 -- the feature sets and the scales are separate words
     python -u -m cehrgpt.tools.linear_prob.train_with_cehrgpt_features \
         --features_data_dir "$output_dir" \
         --output_dir "$output_dir" \
         --report_to "$REPORT_TO" \
+        --model_path "$MODEL_PATH" \
+        --tokenizer_path "$TOKENIZER_PATH" \
         --feature_sets ${FEATURE_SETS_ARGS:-all} $BLOCKWISE_ARGS \
         >> "$cohort_log" 2>&1
 

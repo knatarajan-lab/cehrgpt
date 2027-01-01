@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -520,6 +521,42 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(set(p["concept_id"]), {self.codes[1]})
         with open(os.path.join(output, "metrics.json")) as f:
             self.assertEqual(json.load(f)["outcome"]["zero_shot"]["n"], 30)
+
+    def test_the_linear_probe_scores_its_samples_and_falls_back_to_zero_shot(self):
+        from types import SimpleNamespace
+
+        from cehrgpt.tools.linear_prob import train_with_cehrgpt_features as train
+        from cehrgpt.tools.linear_prob.feature_io import write_feature_info
+
+        root = Path(self.tmp) / "probe"
+        for seed, split in enumerate(("train", "test")):
+            folder, frame = self.features(
+                n=200, dim=2 * N_EMBD, folder=f"probe/features_with_label/{split}_features", seed=seed
+            )
+            for path in Path(folder).glob("*.parquet"):
+                pd.read_parquet(path).assign(
+                    prediction_time=pd.Timestamp(2020, 9, 13), age_at_index=50.0, gender_concept_id=0, race_concept_id=0
+                ).to_parquet(path)
+        write_feature_info(root, 2 * N_EMBD, combined=True, global_is_last_hidden_state=False)
+        train.main(SimpleNamespace(
+            features_data_dir=root, output_dir=root, report_to="none", feature_sets=["global"], local_block_scales=[0.0],
+            global_block_scales=[0.0],
+            zero_shot_task=["90", self.codes[1]], zero_shot_scale=5.0, model_path=self.model_dir, tokenizer_path=None,
+        ))
+        with open(root / "logistic_zero_shot" / "metrics.json") as f:
+            self.assertEqual(json.load(f)["zero_shot_scale"], 5.0)
+        # by the head itself on the global half; with the embeddings at 0 the probe only rescales its logit
+        frame = pd.read_parquet(root / "features_with_label" / "test_features").set_index("subject_id")
+        head = torch.from_numpy(np.stack(frame["features"])[:, :N_EMBD])
+        task = self.tokenizer.get_motor_token_id(self.codes[1])
+        zero_shot = zs.MotorPredictor(self.model.motor_tte, self.bins, "cpu").probabilities(head, [task], [(0.0, 90.0)])
+        expected = pd.Series(torch.logit(zero_shot.double()).numpy().ravel(), index=frame.index)
+        predictions = pd.read_parquet(root / "logistic_zero_shot" / "test_predictions").set_index("subject_id")
+        p = predictions["predicted_boolean_probability"]
+        expected, actual = expected.loc[p.index], np.log(p / (1 - p))
+        slope, intercept = np.polyfit(expected, actual, 1)
+        self.assertNotAlmostEqual(slope, 0.0, places=6)
+        np.testing.assert_allclose(slope * expected + intercept, actual, atol=1e-3 * actual.std())
 
     def test_cv_roc_auc_uses_the_folds_of_the_linear_probe(self):
         from sklearn.metrics import roc_auc_score
