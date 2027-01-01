@@ -30,6 +30,9 @@ DEFAULT_SEED = 42
 DEFAULT_CV_FOLDS = 5
 # The feature set that weighs the others against the task features, or the global ones without them (train_feature_set)
 BLOCKWISE = "blockwise"
+# The feature set with the zero-shot score of the MOTOR head, whose L2 penalty is 1/10**2 of that of the embeddings
+ZERO_SHOT = "zero_shot"
+ZERO_SHOT_SCALE = 10.0
 
 
 def read_validation_ids(tokenized_dataset_path: str) -> np.ndarray:
@@ -124,6 +127,17 @@ def order_samples(df: pd.DataFrame, seed: int = DEFAULT_SEED) -> pd.DataFrame:
 
 def stack_features(df: pd.DataFrame) -> np.ndarray:
     return np.stack(df["features"].apply(lambda x: np.array(x).flatten()))
+
+
+def read_zero_shot_logits(path: str, df: pd.DataFrame) -> np.ndarray:
+    """The logits of the outcome_scores.parquet of zero_shot_motor_predictions for the samples of df, (rows, 1)."""
+    keys = ["subject_id", "prediction_time_posix"]
+    scores = pd.read_parquet(path).drop_duplicates(keys).set_index(keys)["probability"]
+    p = scores.reindex(pd.MultiIndex.from_frame(df[keys])).to_numpy(dtype=np.float64)
+    if np.isnan(p).any():
+        raise ValueError(f"{np.isnan(p).sum()} of the {len(p)} samples have no zero-shot score in {path}")
+    p = np.clip(p, 1e-12, 1 - 1e-12)
+    return np.log(p / (1 - p))[:, None]
 
 
 def prepare_dataset(
@@ -256,14 +270,14 @@ def train_feature_set(
     features_data_dir: Path,
     output_dir: Path,
     block_columns: Optional[Dict[str, slice]] = None,
-    block_scales: Optional[Sequence[float]] = None,
+    block_scales: Optional[Dict[str, Sequence[float]]] = None,
 ) -> None:
     """
     Train and test the logistic regression on one feature set: columns of each feature vector, or all of it (None)
     for the vectors as they were saved, which keep the paths of a single model.
 
     With block_scales (the blockwise set), each of block_columns (the global and the local features next to the task
-    ones, or the local features next to the global ones) in the standardized vectors is multiplied by one of the
+    ones, or the local features next to the global ones) in the standardized vectors is multiplied by one of its
     scales, and of all the combinations the one whose best C has the highest cross-validated ROC-AUC is kept.
     Multiplying a block by a is the same as an L2 penalty 1/a**2 times stronger on it than on the features without a
     scale, so this gives every block its own penalty; 0 leaves the block out.
@@ -319,8 +333,8 @@ def train_feature_set(
         )
         model, best_scales, cv_by_scales = None, {}, {}
         # one combination without scales when the set is not the blockwise one
-        for combination in itertools.product(block_scales or [], repeat=len(block_columns or {})):
-            scales = dict(zip(block_columns or {}, combination))
+        for combination in itertools.product(*(block_scales or {}).values()):
+            scales = dict(zip(block_scales or {}, combination))
             candidate = LogisticRegressionCV(
                 Cs=getattr(args, "num_cs", None) or 10,
                 cv=folds,
@@ -465,7 +479,12 @@ def main(args):
         block_columns = resolve_feature_sets(blocks, num_features, info, getattr(args, "hidden_size", None))
     blockwise_dir = variant_paths(output_dir, BLOCKWISE, False)[1]
     train_blockwise = bool(block_scales) and not (blockwise_dir / "metrics.json").exists()
-    if not pending and not train_blockwise:
+    zero_shot_scores = getattr(args, "zero_shot_scores", None)
+    zero_shot_dir = variant_paths(output_dir, ZERO_SHOT, False)[1]
+    train_zero_shot = bool(zero_shot_scores) and not (zero_shot_dir / "metrics.json").exists()
+    if train_zero_shot and not block_scales:
+        raise ValueError("--zero_shot_scores needs --local_block_scales, the weights of the embeddings next to the score")
+    if not pending and not train_blockwise and not train_zero_shot:
         return
 
     feature_train = pd.read_parquet(train_dir)
@@ -488,7 +507,20 @@ def main(args):
         train_feature_set(args, name, columns, data, features_data_dir, output_dir)
     if train_blockwise:
         train_feature_set(
-            args, BLOCKWISE, None, data, features_data_dir, output_dir, block_columns, block_scales
+            args, BLOCKWISE, None, data, features_data_dir, output_dir, block_columns,
+            {block: block_scales for block in block_columns},
+        )
+    if train_zero_shot:
+        for split, path in zip(("train", "test"), zero_shot_scores):
+            logits = read_zero_shot_logits(path, data[f"feature_{split}"])
+            data[f"{split}_vectors"] = np.hstack([data[f"{split}_vectors"], logits])
+        # the score takes the place of the global features as what the others are weighed against
+        if GLOBAL not in block_columns:
+            block_columns = {GLOBAL: slice(0, block_columns[LOCAL].start), **block_columns}
+        train_feature_set(
+            args, ZERO_SHOT, None, data, features_data_dir, output_dir,
+            {**block_columns, ZERO_SHOT: slice(num_features, num_features + 1)},
+            {**{block: block_scales for block in block_columns}, ZERO_SHOT: [ZERO_SHOT_SCALE]},
         )
 
 
@@ -555,6 +587,15 @@ if __name__ == "__main__":
         "global features when the task features were extracted, are each multiplied by one of these scales (e.g. "
         "0 0.25 0.5 1) and the combination with the best cross-validated ROC-AUC is kept, which gives every block its "
         "own L2 penalty. All 0 is the task features alone (the global ones without them), all 1 the concatenated ones",
+    )
+    parser.add_argument(
+        "--zero_shot_scores",
+        nargs=2,
+        metavar=("TRAIN", "TEST"),
+        help="Also train on the zero-shot score of the MOTOR head next to the embeddings, written to "
+        "logistic_zero_shot/: the outcome_scores.parquet of zero_shot_motor_predictions for the train and for the test "
+        "features. The score is hardly penalized, and the global and the local features are each multiplied by one of "
+        "--local_block_scales",
     )
     parser.add_argument(
         "--hidden_size",

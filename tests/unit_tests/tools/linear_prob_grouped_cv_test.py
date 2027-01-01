@@ -152,6 +152,28 @@ class BlockwiseTest(unittest.TestCase):
         self.assertAlmostEqual(actual["recalibrated"], np.mean(recalibrated), places=4)
         self.assertLess(actual["recalibrated"], actual["raw"])
 
+    def test_the_zero_shot_score_is_joined_by_sample_and_alone_when_the_embeddings_weigh_nothing(self):
+        self.combined(informative=slice(0, 0))  # only the score tells the label
+        paths, expected = [], {}
+        for split, seed in (("train", 2), ("test", 3)):
+            file = self.root / "features_with_label" / f"{split}_features" / "part-0.parquet"
+            frame = pd.read_parquet(file).assign(prediction_time_posix=1577836800.0)
+            frame.to_parquet(file)
+            rng = np.random.default_rng(seed)
+            logit = rng.normal(size=len(frame)) + 2.0 * frame["boolean_value"] - 6
+            scores = frame[["subject_id", "prediction_time_posix"]].assign(probability=1 / (1 + np.exp(-logit)))
+            paths.append(str(self.root / f"{split}_scores.parquet"))
+            scores.sample(frac=1.0, random_state=seed).to_parquet(paths[-1])
+            expected[split] = roc_auc_score(frame["boolean_value"], logit)
+        args = dict(feature_sets=["global"], local_block_scales=[0.0], zero_shot_scores=paths)
+        train.main(make_args(self.root, **args))
+        metrics = metrics_of(self.root, "logistic_zero_shot")
+        self.assertAlmostEqual(metrics["roc_auc"], expected["test"], places=6)
+        self.assertEqual([metrics[f"{b}_scale"] for b in ("global", "local", "zero_shot")], [0.0, 0.0, 10.0])
+        pd.read_parquet(paths[0]).iloc[1:].to_parquet(paths[0])
+        with self.assertRaisesRegex(ValueError, "1 of the 400 samples have no zero-shot score"):
+            train.read_zero_shot_logits(paths[0], pd.read_parquet(self.root / "features_with_label" / "train_features"))
+
     def test_blockwise_needs_combined_features(self):
         write_split(self.root, "train", 100, 0, HIDDEN, slice(0, HIDDEN))
         write_split(self.root, "test", 100, 1, HIDDEN, slice(0, HIDDEN))
