@@ -103,8 +103,8 @@ class DemographicsLookup:
 
 # What the extraction knows about the vectors it saved, for the training to slice them
 FEATURE_INFO_FILE = "feature_info.json"
-GLOBAL, LOCAL, CONCATENATED = "global", "local", "concatenated"
-FEATURE_SETS = (CONCATENATED, GLOBAL, LOCAL)
+GLOBAL, TASK, LOCAL, CONCATENATED = "global", "task", "local", "concatenated"
+FEATURE_SETS = (CONCATENATED, GLOBAL, TASK, LOCAL)
 
 
 def write_feature_info(
@@ -112,6 +112,8 @@ def write_feature_info(
     num_features: int,
     combined: bool,
     global_is_last_hidden_state: bool,
+    motor_tasks: Sequence[str] = (),
+    task_size: int = 0,
 ) -> dict:
     """
     Record how the feature vectors saved in features_dir are laid out.
@@ -120,13 +122,16 @@ def write_feature_info(
     so it has twice the hidden size: [global (the linear probe state) | local (the last token state)]. Without
     them it is the global features alone. A model without a MOTOR head has no linear probe state, and its
     "global" features are the last token state too (global_is_last_hidden_state), the same as the local ones.
+    The embeddings of the patient for motor_tasks, task_size wide, come right after the global features.
     """
     parts = 2 if combined else 1
-    if num_features % parts:
+    if (num_features - task_size) % parts:
         raise ValueError(f"{num_features} features cannot be {parts} parts of the same size")
     info = {
-        "layout": [GLOBAL, LOCAL] if combined else [GLOBAL],
-        "hidden_size": num_features // parts,
+        "layout": [GLOBAL] + [TASK] * bool(task_size) + [LOCAL] * combined,
+        "hidden_size": (num_features - task_size) // parts,
+        "task_size": task_size,
+        "motor_tasks": list(motor_tasks),
         "num_features": num_features,
         "global_is_last_hidden_state": bool(global_is_last_hidden_state),
     }
@@ -154,7 +159,8 @@ def resolve_feature_sets(
     The feature sets to train, as the columns of the saved vectors that each one uses.
 
     requested is None or ["all"] for every set the saved features allow, or a list of "concatenated" (the vectors as
-    they were saved), "global" and "local". The global and the local features can only be told apart in vectors that
+    they were saved), "global", "task" (the embeddings for MOTOR tasks, when they were extracted) and "local".
+    The global and the local features can only be told apart in vectors that
     were saved combined (twice the hidden size), which feature_info.json tells, or hidden_size when the file is missing
     (an extraction from before it was written). The first set is the vectors as saved. A set that the vectors do not
     allow is an error when it was asked for by name.
@@ -164,22 +170,27 @@ def resolve_feature_sets(
             f"feature_info.json describes {info['num_features']} features but the vectors have {num_features}"
         )
     hidden_size = info["hidden_size"] if info else hidden_size
-    if hidden_size and num_features not in (hidden_size, 2 * hidden_size):
+    # Files from before the embeddings for MOTOR tasks do not have task_size
+    task_size = info.get("task_size", 0) if info else 0
+    if hidden_size and num_features - task_size not in (hidden_size, 2 * hidden_size):
         # a vector is the global features (the hidden size) or the global and the local features (twice)
         raise ValueError(
             f"The features are {num_features} wide, which is neither the hidden size {hidden_size} (global features "
             f"only) nor twice it (global and local features combined)"
         )
-    combined = bool(hidden_size) and num_features == 2 * hidden_size
-    if info and len(info["layout"]) == 2 and not combined:
+    combined = bool(hidden_size) and num_features - task_size == 2 * hidden_size
+    if info and LOCAL in info["layout"] and not combined:
         raise ValueError(f"The features are {num_features} wide, not twice the hidden size {hidden_size}")
     # The vectors as saved are the global features alone when they are known not to be combined; when nothing says
     # how they are laid out they are just the vectors
-    only_global = bool(info and len(info["layout"]) == 1) or bool(hidden_size and not combined)
+    only_global = bool(info and len(info["layout"]) == 1) or bool(hidden_size and not combined and not task_size)
     available: Dict[str, Optional[slice]] = {GLOBAL if only_global else CONCATENATED: None}
-    if combined:
+    if combined or task_size:
         available[GLOBAL] = slice(0, hidden_size)
-        available[LOCAL] = slice(hidden_size, num_features)
+    if task_size:
+        available[TASK] = slice(hidden_size, hidden_size + task_size)
+    if combined:
+        available[LOCAL] = slice(hidden_size + task_size, num_features)
 
     if not requested or list(requested) == ["all"]:
         chosen = list(available)
@@ -192,6 +203,8 @@ def resolve_feature_sets(
     if unknown:
         raise ValueError(f"Unknown feature sets {unknown}; the choices are {list(FEATURE_SETS)} or all")
     missing = [name for name in requested if name not in available]
+    if TASK in missing:
+        raise ValueError("The vectors have no embeddings for MOTOR tasks. Extract them with --motor_task_features.")
     if missing:
         raise ValueError(
             f"The feature sets {missing} need features that were saved combined (twice the hidden size), but the "

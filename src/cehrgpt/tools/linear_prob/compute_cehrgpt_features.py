@@ -55,6 +55,7 @@ from cehrgpt.runners.multi_gpu_util import (
     expand_gpu_workers,
     resolve_gpu_ids,
     run_workers,
+    select_gpu,
     strip_cli_option,
 )
 from cehrgpt.tools.linear_prob.feature_io import (
@@ -70,6 +71,21 @@ def get_torch_dtype(torch_dtype: Optional[str] = None) -> Union[torch.dtype, str
     if torch_dtype and hasattr(torch, torch_dtype):
         return getattr(torch, torch_dtype)
     return torch.float32
+
+
+def existing_motor_tasks(config, tokenizer: CehrGptTokenizer, concepts: List[str]) -> List[str]:
+    """The concepts that are tasks of the MOTOR head."""
+    if not (config.include_motor_time_to_event and config.motor_task_embedding):
+        raise ValueError("motor_task_features needs a model trained with motor_task_embedding")
+    tokenizer.set_motor_ancestor_tasks(config.motor_ancestor_tasks)
+    missing = [c for c in concepts if not tokenizer.is_motor_time_to_event_code(c)]
+    if missing:
+        LOG.warning(
+            "Not in the MOTOR task list the model was pretrained on: %s. Using %s",
+            missing,
+            "the other tasks" if len(missing) < len(concepts) else "the general patient features",
+        )
+    return [c for c in concepts if c not in missing]
 
 
 def _ensure_1d(arr: np.ndarray) -> np.ndarray:
@@ -412,8 +428,7 @@ def main():
             if exit_code:
                 sys.exit(exit_code)
             return
-        # CUDA has not been initialized yet, so this pins the single requested GPU
-        os.environ["CUDA_VISIBLE_DEVICES"] = cuda_devices[0]
+        select_gpu(cuda_devices[0])
     if torch.cuda.is_available():
         device = torch.device("cuda")
     else:
@@ -435,6 +450,12 @@ def main():
         .eval()
         .to(device)
     )
+    motor_concepts = []
+    if cehrgpt_args.motor_task_features:
+        motor_concepts = existing_motor_tasks(
+            cehrgpt_model.config, cehrgpt_tokenizer, cehrgpt_args.motor_task_features
+        )
+    motor_tasks = [cehrgpt_tokenizer.get_motor_token_id(c) for c in motor_concepts]
 
     for additional_token in [LINEAR_PROB_TOKEN, RANDOM_TOKEN]:
         if additional_token not in cehrgpt_tokenizer.get_vocab():
@@ -554,6 +575,7 @@ def main():
     # What the training needs to know to take the global or the local features out of the vectors
     num_features = None
     global_is_last_hidden_state = False
+    task_size = 0
 
     for split, data_loader in data_loaders:
         feature_output_folder = (
@@ -609,17 +631,21 @@ def main():
                     global_is_last_hidden_state = True
 
                 if cehrgpt_args.sample_packing:
-                    features = (
-                        extract_features_from_packed_sequence(
-                            linear_prob_hs,
-                            batch["attention_mask"],
-                        )
-                        .cpu()
-                        .float()
-                        .detach()
-                        .numpy()
-                        .squeeze(axis=0)
-                    )
+                    global_features = extract_features_from_packed_sequence(
+                        linear_prob_hs,
+                        batch["attention_mask"],
+                    ).squeeze(0)
+                else:
+                    global_features = linear_prob_hs[..., -1, :]
+                if motor_tasks:
+                    task_features = cehrgpt_model.motor_tte.embed(
+                        global_features, motor_tasks
+                    ).flatten(1)
+                    task_size = int(task_features.shape[-1])
+                    global_features = torch.cat([global_features, task_features], dim=-1)
+                features = global_features.cpu().float().detach().numpy()
+
+                if cehrgpt_args.sample_packing:
                     if cehrgpt_args.combine_global_local_features:
                         last_features = (
                             extract_features_from_packed_sequence(
@@ -634,13 +660,6 @@ def main():
                         )
                         features = np.concatenate([features, last_features], axis=-1)
                 else:
-                    features = (
-                        linear_prob_hs[..., -1, :]
-                        .cpu()
-                        .float()
-                        .detach()
-                        .numpy()
-                    )
                     if cehrgpt_args.combine_global_local_features:
                         last_features = (
                             cehrgpt_output.hidden_states[-1][..., -1, :]
@@ -680,6 +699,8 @@ def main():
             num_features,
             combined=bool(cehrgpt_args.combine_global_local_features),
             global_is_last_hidden_state=global_is_last_hidden_state,
+            motor_tasks=motor_concepts,
+            task_size=task_size,
         )
         LOG.info("The layout of the features: %s", info)
 

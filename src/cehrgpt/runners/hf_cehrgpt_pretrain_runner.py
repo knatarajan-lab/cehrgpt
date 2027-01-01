@@ -241,11 +241,23 @@ def load_and_create_model(
     torch_dtype = get_torch_dtype(model_args.torch_dtype)
     model_abspath = os.path.expanduser(model_args.model_name_or_path)
     if cehrgpt_args.continue_pretrain:
+        new_head = {}
         try:
+            if (
+                cehrgpt_args.motor_task_embedding
+                and not CEHRGPTConfig.from_pretrained(model_abspath).motor_task_embedding
+            ):
+                # Replaces the MOTOR head of the checkpoint, whose task weights are kept
+                new_head = {
+                    "motor_task_embedding": True,
+                    "motor_task_embedding_size": cehrgpt_args.motor_task_embedding_size,
+                }
             pretrained_model = CEHRGPT2LMHeadModel.from_pretrained(
                 model_abspath,
                 attn_implementation=attn_implementation,
                 torch_dtype=torch_dtype,
+                motor_num_sampled_tasks=cehrgpt_args.motor_num_sampled_tasks,
+                **new_head,
             )
             if (
                 pretrained_model.config.max_position_embeddings
@@ -342,6 +354,9 @@ def load_and_create_model(
             motor_max_log2_cumulative_hazard=cehrgpt_args.motor_max_log2_cumulative_hazard,
             linear_prob_n_layer=cehrgpt_args.linear_prob_n_layer,
             motor_head_on_decoder=cehrgpt_args.motor_head_on_decoder,
+            motor_task_embedding=cehrgpt_args.motor_task_embedding,
+            motor_task_embedding_size=cehrgpt_args.motor_task_embedding_size,
+            motor_num_sampled_tasks=cehrgpt_args.motor_num_sampled_tasks,
             motor_ancestor_tasks=cehrgpt_args.motor_ancestor_tasks,
             ve_token_id=tokenizer.ve_token_id,
             vs_token_id=tokenizer.vs_token_id,
@@ -778,9 +793,17 @@ def main():
             or model.config.motor_tte_vocab_size != motor_tte_vocab_size
         ):
             model.config.motor_head_on_decoder = cehrgpt_args.motor_head_on_decoder
+            model.config.motor_task_embedding = cehrgpt_args.motor_task_embedding
+            model.config.motor_task_embedding_size = cehrgpt_args.motor_task_embedding_size
             model.config.linear_prob_n_layer = cehrgpt_args.linear_prob_n_layer
         else:
-            for name in ("motor_head_on_decoder", "linear_prob_n_layer", "tie_motor_task_embeddings"):
+            for name in (
+                "motor_head_on_decoder",
+                "motor_task_embedding",
+                "motor_task_embedding_size",
+                "linear_prob_n_layer",
+                "tie_motor_task_embeddings",
+            ):
                 requested, loaded = getattr(cehrgpt_args, name), getattr(model.config, name)
                 if requested != loaded:
                     LOG.warning(

@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import pickle
@@ -11,13 +12,15 @@ import pandas as pd
 import polars as pl
 import pyarrow.dataset as pa_dataset
 from sklearn.linear_model import LogisticRegressionCV
-from sklearn.model_selection import StratifiedGroupKFold
-from sklearn.metrics import auc, precision_recall_curve, roc_auc_score
+from sklearn.model_selection import StratifiedGroupKFold, check_cv
+from sklearn.metrics import auc, log_loss, precision_recall_curve, roc_auc_score
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from cehrgpt.tools.linear_prob.feature_io import (
     FEATURE_SETS,
+    GLOBAL,
     LOCAL,
+    TASK,
     read_feature_info,
     resolve_feature_sets,
 )
@@ -25,12 +28,39 @@ from cehrgpt.tools.linear_prob.feature_io import (
 
 DEFAULT_SEED = 42
 DEFAULT_CV_FOLDS = 5
-# The feature set that weighs the local half against the global half (see train_feature_set)
+# The feature set that weighs the others against the task features, or the global ones without them (train_feature_set)
 BLOCKWISE = "blockwise"
+# The feature set with the zero-shot score of the MOTOR head, whose L2 penalty is 1/10**2 of that of the embeddings
+ZERO_SHOT = "zero_shot"
+ZERO_SHOT_SCALE = 10.0
+
+
+def read_validation_ids(tokenized_dataset_path: str) -> np.ndarray:
+    """The patients that pretraining held out: those of the validation split of its tokenized dataset."""
+    from datasets import load_from_disk
+
+    return np.asarray(load_from_disk(tokenized_dataset_path)["validation"].unique("person_id"))
+
+
+def validation_summary(labels: np.ndarray, scores: np.ndarray, subject_ids: np.ndarray) -> Dict[str, Any]:
+    """The size of a validation set and the 95% interval of its ROC-AUC, from 1000 resamples of its subjects."""
+    _, subjects = np.unique(subject_ids, return_inverse=True)
+    num_subjects = subjects.max() + 1
+    rng = np.random.default_rng(DEFAULT_SEED)
+    roc_aucs = []
+    for _ in range(1000):
+        weights = np.bincount(rng.integers(0, num_subjects, num_subjects), minlength=num_subjects)[subjects]
+        if weights[labels == 1].any() and weights[labels == 0].any():
+            roc_aucs.append(roc_auc_score(labels, scores, sample_weight=weights))
+    return {
+        "num_samples": len(labels),
+        "num_positives": int(np.sum(labels)),
+        "roc_auc_95_ci": np.percentile(roc_aucs, [2.5, 97.5]).tolist(),
+    }
 
 
 def cv_folds(
-    labels: np.ndarray, subject_ids: np.ndarray, args
+    labels: np.ndarray, subject_ids: np.ndarray, args, validation_ids: Optional[np.ndarray] = None
 ) -> Union[int, List[Tuple[np.ndarray, np.ndarray]]]:
     """
     The folds that LogisticRegressionCV picks C with.
@@ -39,7 +69,14 @@ def cv_folds(
     have several prediction times of the same subject, and folds that split them score C on subjects the model was
     fit on, which favours a weak penalty. With --disable_group_cv_by_subject, the number of folds, which
     LogisticRegressionCV turns into an unshuffled StratifiedKFold, as the earlier results were trained.
+
+    With validation_ids there is a single fold: fit on the other subjects, score on these.
     """
+    if validation_ids is not None:
+        held_out = np.isin(subject_ids, validation_ids)
+        if len(np.unique(labels[held_out])) < 2:
+            raise ValueError(f"The {held_out.sum()} samples of validation patients do not have both labels")
+        return [(np.flatnonzero(~held_out), np.flatnonzero(held_out))]
     n_folds = getattr(args, "cv_folds", None) or DEFAULT_CV_FOLDS
     if getattr(args, "disable_group_cv_by_subject", False):
         return n_folds
@@ -53,6 +90,13 @@ def best_cv_roc_auc(model: LogisticRegressionCV) -> float:
     """The cross-validated ROC-AUC of the C that the model picked (the mean over the folds)."""
     scores = next(iter(model.scores_.values()))  # (folds, Cs), one entry for a binary label
     return float(scores.mean(axis=0).max())
+
+
+def held_out_logits(model: LogisticRegressionCV, features: np.ndarray, folds) -> List[np.ndarray]:
+    """The logits of each fold's held-out samples with the C that the model picked, from the fit without them."""
+    best_c = next(iter(model.scores_.values())).mean(axis=0).argmax()
+    coefficients = next(iter(model.coefs_paths_.values()))[:, best_c]  # the intercept is the last one
+    return [features[test] @ c[:-1] + c[-1] for (_, test), c in zip(folds, coefficients)]
 
 
 def order_samples(df: pd.DataFrame, seed: int = DEFAULT_SEED) -> pd.DataFrame:
@@ -83,6 +127,17 @@ def order_samples(df: pd.DataFrame, seed: int = DEFAULT_SEED) -> pd.DataFrame:
 
 def stack_features(df: pd.DataFrame) -> np.ndarray:
     return np.stack(df["features"].apply(lambda x: np.array(x).flatten()))
+
+
+def read_zero_shot_logits(path: str, df: pd.DataFrame) -> np.ndarray:
+    """The logits of the outcome_scores.parquet of zero_shot_motor_predictions for the samples of df, (rows, 1)."""
+    keys = ["subject_id", "prediction_time_posix"]
+    scores = pd.read_parquet(path).drop_duplicates(keys).set_index(keys)["probability"]
+    p = scores.reindex(pd.MultiIndex.from_frame(df[keys])).to_numpy(dtype=np.float64)
+    if np.isnan(p).any():
+        raise ValueError(f"{np.isnan(p).sum()} of the {len(p)} samples have no zero-shot score in {path}")
+    p = np.clip(p, 1e-12, 1 - 1e-12)
+    return np.log(p / (1 - p))[:, None]
 
 
 def prepare_dataset(
@@ -197,14 +252,13 @@ def variant_paths(output_dir: Path, name: str, as_saved: bool):
     return logistic_dir / "feature_processor.pickle", logistic_dir
 
 
-def scale_local(
-    features: np.ndarray, local_columns: Optional[slice], scale: Optional[float]
+def scale_blocks(
+    features: np.ndarray, block_columns: Dict[str, slice], scales: Dict[str, float]
 ) -> np.ndarray:
-    """The features with the (standardized) local columns multiplied by scale; unchanged when scale is None."""
-    if scale is None or local_columns is None:
-        return features
-    features = features.copy()
-    features[:, local_columns] *= scale
+    """The (standardized) features with the columns of each block multiplied by its scale."""
+    features = features.copy() if scales else features
+    for block, scale in scales.items():
+        features[:, block_columns[block]] *= scale
     return features
 
 
@@ -215,19 +269,20 @@ def train_feature_set(
     data: Dict[str, Any],
     features_data_dir: Path,
     output_dir: Path,
-    local_columns: Optional[slice] = None,
-    local_scales: Optional[Sequence[float]] = None,
+    block_columns: Optional[Dict[str, slice]] = None,
+    block_scales: Optional[Dict[str, Sequence[float]]] = None,
 ) -> None:
     """
     Train and test the logistic regression on one feature set: columns of each feature vector, or all of it (None)
     for the vectors as they were saved, which keep the paths of a single model.
 
-    With local_scales (the blockwise set), the local columns of the standardized vectors are multiplied by each scale
-    in turn and the scale whose best C has the highest cross-validated ROC-AUC is kept. Multiplying the local columns
-    by a is the same as an L2 penalty 1/a**2 times stronger on them than on the global ones, so this gives the two
-    halves their own penalty; a scale of 0 is the global features alone.
+    With block_scales (the blockwise set), each of block_columns (the global and the local features next to the task
+    ones, or the local features next to the global ones) in the standardized vectors is multiplied by one of its
+    scales, and of all the combinations the one whose best C has the highest cross-validated ROC-AUC is kept.
+    Multiplying a block by a is the same as an L2 penalty 1/a**2 times stronger on it than on the features without a
+    scale, so this gives every block its own penalty; 0 leaves the block out.
     """
-    as_saved = columns is None and not local_scales
+    as_saved = columns is None and not block_scales
     feature_train, feature_test = data["feature_train"], data["feature_test"]
     feature_processor_path, logistic_dir = variant_paths(output_dir, name, as_saved)
     logistic_dir.mkdir(exist_ok=True, parents=True)
@@ -274,10 +329,12 @@ def train_feature_set(
             feature_train, feature_processor, data["train_vectors"], columns
         )
         folds = cv_folds(
-            train_dataset["boolean_value"], train_dataset["subject_id"], args
+            train_dataset["boolean_value"], train_dataset["subject_id"], args, data["validation_ids"]
         )
-        model, local_scale, cv_by_scale = None, None, {}
-        for scale in local_scales or [None]:
+        model, best_scales, cv_by_scales = None, {}, {}
+        # one combination without scales when the set is not the blockwise one
+        for combination in itertools.product(*(block_scales or {}).values()):
+            scales = dict(zip(block_scales or {}, combination))
             candidate = LogisticRegressionCV(
                 Cs=getattr(args, "num_cs", None) or 10,
                 cv=folds,
@@ -287,27 +344,40 @@ def train_feature_set(
                 n_jobs=8,
             )
             candidate.fit(
-                scale_local(train_dataset["features"], local_columns, scale),
+                scale_blocks(train_dataset["features"], block_columns, scales),
                 train_dataset["boolean_value"],
             )
-            if scale is not None:
-                cv_by_scale[scale] = best_cv_roc_auc(candidate)
-                print(f"Logistic ({name}): local scale {scale}, CV ROC-AUC {cv_by_scale[scale]:.4f}")
+            if scales:
+                label = ", ".join(f"{block} {scale}" for block, scale in scales.items())
+                cv_by_scales[label] = best_cv_roc_auc(candidate)
+                print(f"Logistic ({name}): scales {label}, CV ROC-AUC {cv_by_scales[label]:.4f}")
             if model is None or best_cv_roc_auc(candidate) > best_cv_roc_auc(model):
-                model, local_scale = candidate, scale
-        if local_scale is not None:
-            # the scale is part of the model: the test features are scaled the same way
-            model.local_scale_ = local_scale
-            model.cv_roc_auc_by_local_scale_ = cv_by_scale
+                model, best_scales = candidate, scales
+        if best_scales:
+            # the scales are part of the model: the test features are scaled the same way
+            model.block_scales_ = best_scales
+            model.cv_roc_auc_by_scales_ = cv_by_scales
+        # model is refit on all the subjects: score the held-out ones with the fits that did not see them
+        features = scale_blocks(train_dataset["features"], block_columns, best_scales)
+        labels, subject_ids = train_dataset["boolean_value"], train_dataset["subject_id"]
+        folds = list(check_cv(folds, labels, classifier=True).split(features, labels))
+        logits = held_out_logits(model, features, folds)
+        model.cv_log_loss_ = float(
+            np.mean([log_loss(labels[test], 1 / (1 + np.exp(-z))) for (_, test), z in zip(folds, logits)])
+        )
+        if data["validation_ids"] is not None:
+            held_out = folds[0][1]
+            model.validation_ = validation_summary(labels[held_out], logits[0], subject_ids[held_out])
         with open(logistic_model_file, "wb") as f:
             pickle.dump(model, f)
 
     test_dataset = prepare_dataset(
         feature_test, feature_processor, data["test_vectors"], columns
     )
-    test_dataset["features"] = scale_local(
-        test_dataset["features"], local_columns, getattr(model, "local_scale_", None)
-    )
+    if block_scales:
+        test_dataset["features"] = scale_blocks(
+            test_dataset["features"], block_columns, model.block_scales_
+        )
 
     y_pred = model.predict_proba(test_dataset["features"])[:, 1]
     logistic_predictions = pl.DataFrame(
@@ -335,14 +405,16 @@ def train_feature_set(
         "pr_auc": pr_auc,
         # how C was picked, to compare the cross-validated ROC-AUC with the test one
         "cv_roc_auc": best_cv_roc_auc(model),
+        # None for a saved model from before it was computed
+        "cv_log_loss": getattr(model, "cv_log_loss_", None),
         "C": float(model.C_[0]),
         "cv": "stratified" if getattr(args, "disable_group_cv_by_subject", False) else "grouped by subject",
     }
-    if getattr(model, "local_scale_", None) is not None:
-        metrics["local_scale"] = float(model.local_scale_)
-        metrics["cv_roc_auc_by_local_scale"] = {
-            str(k): v for k, v in model.cv_roc_auc_by_local_scale_.items()
-        }
+    if data["validation_ids"] is not None:
+        metrics.update({"cv": "validation patients of pretraining", "validation": model.validation_})
+    if block_scales:
+        metrics.update({f"{block}_scale": scale for block, scale in model.block_scales_.items()})
+        metrics["cv_roc_auc_by_scales"] = model.cv_roc_auc_by_scales_
     print(f"Logistic ({name}):", features_data_dir.name, metrics)
     with open(logistic_test_result_file, "w") as f:
         json.dump(metrics, f, indent=4)
@@ -398,14 +470,21 @@ def main(args):
                 )
         else:
             pending[name] = columns
-    local_scales = getattr(args, "local_block_scales", None)
-    local_columns = None
-    if local_scales:
-        # the local columns of the combined vectors; an error when the vectors were not saved combined
-        local_columns = resolve_feature_sets([LOCAL], num_features, info, getattr(args, "hidden_size", None))[LOCAL]
+    block_scales = getattr(args, "local_block_scales", None)
+    block_columns = None
+    if block_scales:
+        # the task features keep a weight of 1, or the global ones without them; an error for the global ones alone
+        layout = info["layout"] if info else []
+        blocks = [name for name in layout if name != (TASK if TASK in layout else GLOBAL)] or [LOCAL]
+        block_columns = resolve_feature_sets(blocks, num_features, info, getattr(args, "hidden_size", None))
     blockwise_dir = variant_paths(output_dir, BLOCKWISE, False)[1]
-    train_blockwise = bool(local_scales) and not (blockwise_dir / "metrics.json").exists()
-    if not pending and not train_blockwise:
+    train_blockwise = bool(block_scales) and not (blockwise_dir / "metrics.json").exists()
+    zero_shot_scores = getattr(args, "zero_shot_scores", None)
+    zero_shot_dir = variant_paths(output_dir, ZERO_SHOT, False)[1]
+    train_zero_shot = bool(zero_shot_scores) and not (zero_shot_dir / "metrics.json").exists()
+    if train_zero_shot and not block_scales:
+        raise ValueError("--zero_shot_scores needs --local_block_scales, the weights of the embeddings next to the score")
+    if not pending and not train_blockwise and not train_zero_shot:
         return
 
     feature_train = pd.read_parquet(train_dir)
@@ -415,18 +494,33 @@ def main(args):
     seed = getattr(args, "seed", DEFAULT_SEED)
     feature_train = order_samples(feature_train, seed)
     feature_test = order_samples(feature_test, seed)
+    validation_path = getattr(args, "validation_dataset_path", None)
     data = {
         "feature_train": feature_train,
         "feature_test": feature_test,
         # stacked once for all the feature sets, which only differ in the columns that they use
         "train_vectors": stack_features(feature_train),
         "test_vectors": stack_features(feature_test),
+        "validation_ids": read_validation_ids(validation_path) if validation_path else None,
     }
     for name, columns in pending.items():
         train_feature_set(args, name, columns, data, features_data_dir, output_dir)
     if train_blockwise:
         train_feature_set(
-            args, BLOCKWISE, None, data, features_data_dir, output_dir, local_columns, local_scales
+            args, BLOCKWISE, None, data, features_data_dir, output_dir, block_columns,
+            {block: block_scales for block in block_columns},
+        )
+    if train_zero_shot:
+        for split, path in zip(("train", "test"), zero_shot_scores):
+            logits = read_zero_shot_logits(path, data[f"feature_{split}"])
+            data[f"{split}_vectors"] = np.hstack([data[f"{split}_vectors"], logits])
+        # the score takes the place of the global features as what the others are weighed against
+        if GLOBAL not in block_columns:
+            block_columns = {GLOBAL: slice(0, block_columns[LOCAL].start), **block_columns}
+        train_feature_set(
+            args, ZERO_SHOT, None, data, features_data_dir, output_dir,
+            {**block_columns, ZERO_SHOT: slice(num_features, num_features + 1)},
+            {**{block: block_scales for block in block_columns}, ZERO_SHOT: [getattr(args, "zero_shot_scale", ZERO_SHOT_SCALE)]},
         )
 
 
@@ -447,11 +541,12 @@ if __name__ == "__main__":
         nargs="+",
         choices=["all", *FEATURE_SETS],
         default=None,
-        help="The features to train a logistic regression on: concatenated (the saved vectors, global then local), "
-        "global (the linear probe state) and local (the last token state). The global and the local features "
+        help="The features to train a logistic regression on: concatenated (the saved vectors), global (the linear "
+        "probe state), task (the embeddings of the patient for MOTOR tasks, extracted with --motor_task_features) "
+        "and local (the last token state). The global and the local features "
         "can only be told apart in features that were extracted with --combine_global_local_features true "
         "(twice the hidden size). Default: all of them when the features allow, else the saved vectors. "
-        "The saved vectors are written to logistic/, the others to logistic_global/ and logistic_local/",
+        "The saved vectors are written to logistic/, the others to logistic_global/, logistic_task/ and logistic_local/",
     )
     parser.add_argument(
         "--seed",
@@ -473,6 +568,12 @@ if __name__ == "__main__":
         help=f"The number of cross-validation folds that C is picked with (default: {DEFAULT_CV_FOLDS})",
     )
     parser.add_argument(
+        "--validation_dataset_path",
+        help="Pick C, and the block scales, on the patients that pretraining held out instead of with "
+        "cross-validation: the tokenized dataset of pretraining, whose validation split names them. The model is "
+        "then fit on all the training samples. Use another --output_dir than for the cross-validated results",
+    )
+    parser.add_argument(
         "--num_cs",
         type=int,
         default=10,
@@ -482,10 +583,26 @@ if __name__ == "__main__":
         "--local_block_scales",
         nargs="+",
         type=float,
-        help="Also train the blockwise model on combined features, written to logistic_blockwise/: the "
-        "standardized local columns are multiplied by each of these scales (e.g. 0 0.25 0.5 1) and the scale with "
-        "the best cross-validated ROC-AUC is kept, which gives the local features their own L2 penalty. "
-        "0 is the global features alone and 1 the concatenated ones",
+        help="Also train the blockwise model, written to logistic_blockwise/: the standardized local features, and the "
+        "global features when the task features were extracted, are each multiplied by one of these scales (e.g. "
+        "0 0.25 0.5 1) and the combination with the best cross-validated ROC-AUC is kept, which gives every block its "
+        "own L2 penalty. All 0 is the task features alone (the global ones without them), all 1 the concatenated ones",
+    )
+    parser.add_argument(
+        "--zero_shot_scores",
+        nargs=2,
+        metavar=("TRAIN", "TEST"),
+        help="Also train on the zero-shot score of the MOTOR head next to the embeddings, written to "
+        "logistic_zero_shot/: the outcome_scores.parquet of zero_shot_motor_predictions for the train and for the test "
+        "features. The score is hardly penalized, and the global and the local features are each multiplied by one of "
+        "--local_block_scales",
+    )
+    parser.add_argument(
+        "--zero_shot_scale",
+        type=float,
+        default=ZERO_SHOT_SCALE,
+        help="What the standardized zero-shot score is multiplied by: its L2 penalty is 1/scale**2 of that of an "
+        f"embedding with a scale of 1 (default: {ZERO_SHOT_SCALE})",
     )
     parser.add_argument(
         "--hidden_size",

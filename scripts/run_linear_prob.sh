@@ -32,15 +32,24 @@ usage() {
     echo "  --disable_sample_packing       Disable sample packing (enabled by default)"
     echo "  --disable_combine_global_local Disable combining global and local features (enabled by default)."
     echo "                                 The extracted features are then the global features alone"
+    echo "  --motor_task_features=LIST     Cohorts to also extract the embeddings of the patient for MOTOR tasks for,"
+    echo "                                 next to the global (and local) features, comma separated, with the"
+    echo "                                 concept ids of a cohort joined by +, e.g. htn:320128,readmission:9201+262"
+    echo "                                 (needs a model with motor_task_embedding)"
     echo "  --feature_sets=LIST            The features to train a logistic regression on, comma separated:"
-    echo "                                 concatenated (the extracted features, global then local), global (the"
-    echo "                                 linear probe state) and local (the last token state), or all (default)."
+    echo "                                 concatenated (the extracted features), global (the linear probe state),"
+    echo "                                 task (the embeddings of --motor_task_features) and local (the last"
+    echo "                                 token state), or all (default)."
     echo "                                 Global and local need the features combined (the default). The"
     echo "                                 concatenated features are written to <cohort>/<model_name>/logistic/,"
-    echo "                                 the others to logistic_global/ and logistic_local/ next to it"
-    echo "  --local_block_scales=LIST      Also train the blockwise model (logistic_blockwise/) on combined features: the"
-    echo "                                 local features are tried at each of these scales, comma separated"
+    echo "                                 the others to logistic_global/, logistic_task/ and logistic_local/"
+    echo "  --local_block_scales=LIST      Also train the blockwise model (logistic_blockwise/): the local features, and"
+    echo "                                 the global ones when there are task features (which keep a weight of 1),"
+    echo "                                 are tried at every combination of these scales, comma separated"
     echo "                                 (default: 0,0.25,0.5,1; none to turn it off)"
+    echo "  --use_validation_patients      Pick C and the block scales on the patients that pretraining held out (the"
+    echo "                                 validation split of --tokenized_full_dataset_path) instead of with"
+    echo "                                 cross-validation. The results go to <cohort>/<model_name>/validation/"
     echo "  --add_random_token             Enable adding random token (disabled by default)"
     echo "  --disable_include_demographics Drop the demographic prompt when a patient is cut to the context"
     echo "                                 window (by default the prompt is kept)"
@@ -81,8 +90,10 @@ TORCH_TYPE="bfloat16"
 DISABLE_SAMPLE_PACKING="false"
 DISABLE_COMBINE_GLOBAL_LOCAL="false"
 FEATURE_SETS=""
+MOTOR_TASK_FEATURES=""
 LOCAL_BLOCK_SCALES="0,0.25,0.5,1"
 SKIP_FEATURE_EXTRACTION="false"
+USE_VALIDATION_PATIENTS="false"
 ADD_RANDOM_TOKEN="false"
 INCLUDE_DEMOGRAPHICS="true"
 REFRESH_PROCESSED_DATASET="false"
@@ -151,11 +162,17 @@ for arg in "$@"; do
         --disable_combine_global_local)
             DISABLE_COMBINE_GLOBAL_LOCAL="true"
             ;;
+        --motor_task_features=*)
+            MOTOR_TASK_FEATURES="${arg#*=}"
+            ;;
         --feature_sets=*)
             FEATURE_SETS="${arg#*=}"
             ;;
         --local_block_scales=*)
             LOCAL_BLOCK_SCALES="${arg#*=}"
+            ;;
+        --use_validation_patients)
+            USE_VALIDATION_PATIENTS="true"
             ;;
         --add_random_token)
             ADD_RANDOM_TOKEN="true"
@@ -324,36 +341,53 @@ LOCAL_BLOCK_SCALES_ARGS=$(echo "$LOCAL_BLOCK_SCALES" | tr ',' ' ')
 [ "$LOCAL_BLOCK_SCALES" = "none" ] && LOCAL_BLOCK_SCALES_ARGS=""
 for feature_set in $FEATURE_SETS_ARGS; do
     case "$feature_set" in
-        all|concatenated|global|local) ;;
+        all|concatenated|global|task|local) ;;
         *)
-            echo "Error: unknown feature set '$feature_set' in --feature_sets=$FEATURE_SETS (use all, concatenated, global, local)"
+            echo "Error: unknown feature set '$feature_set' in --feature_sets=$FEATURE_SETS (use all, concatenated, global, task, local)"
             exit 1
             ;;
     esac
-    if [ "$DISABLE_COMBINE_GLOBAL_LOCAL" = "true" ] && { [ "$feature_set" = "local" ] || [ "$feature_set" = "concatenated" ]; }; then
+    if [ "$DISABLE_COMBINE_GLOBAL_LOCAL" = "true" ] && { [ "$feature_set" = "local" ] || { [ "$feature_set" = "concatenated" ] && [ -z "$MOTOR_TASK_FEATURES" ]; }; }; then
         echo "Error: the $feature_set features need the global and local features combined, which --disable_combine_global_local turns off"
         exit 1
     fi
 done
 
+# The results of the validation patients are kept apart from the cross-validated ones
+RESULTS_SUBDIR=""
+VALIDATION_DATASET_PATH=""
+if [ "$USE_VALIDATION_PATIENTS" = "true" ]; then
+    if [ -z "$TOKENIZED_FULL_DATASET_PATH" ]; then
+        echo "Error: --use_validation_patients needs --tokenized_full_dataset_path"
+        exit 1
+    fi
+    RESULTS_SUBDIR="/validation"
+    VALIDATION_DATASET_PATH="$TOKENIZED_FULL_DATASET_PATH"
+fi
+
 # The result folders of the feature sets that were asked for, one per line, in <output_dir>. The extracted features
-# (concatenated, or the global features when they were not combined) are written to logistic/, the global and the
-# local features of combined features to logistic_global/ and logistic_local/. feature_info.json, which the
-# extraction writes, tells whether the features were combined and whether the model has a separate global state.
+# (concatenated, or the global features when they are alone) are written to logistic/, the global, the task and the
+# local features in them to logistic_global/, logistic_task/ and logistic_local/. feature_info.json, which the
+# extraction writes, tells which of them there are and whether the model has a separate global state.
 required_result_dirs() {
     info="$1/feature_info.json"
     combined="false"
-    if [ -f "$info" ] && grep -q '"local"' "$info"; then
-        combined="true"
+    task="false"
+    if [ -f "$info" ]; then
+        grep -q '"local"' "$info" && combined="true"
+        grep -q '"task"' "$info" && task="true"
     fi
-    # the blockwise model needs the combined features
-    if [ -n "$LOCAL_BLOCK_SCALES_ARGS" ] && [ "$combined" = "true" ]; then
+    several="false"
+    if [ "$combined" = "true" ] || [ "$task" = "true" ]; then several="true"; fi
+    # the blockwise model needs features next to the global ones
+    if [ -n "$LOCAL_BLOCK_SCALES_ARGS" ] && [ "$several" = "true" ]; then
         echo "logistic_blockwise"
     fi
     if [ -z "$FEATURE_SETS_ARGS" ] || [ "$FEATURE_SETS_ARGS" = "all" ]; then
         echo "logistic"
+        if [ "$several" = "true" ]; then echo "logistic_global"; fi
+        if [ "$task" = "true" ]; then echo "logistic_task"; fi
         if [ "$combined" = "true" ]; then
-            echo "logistic_global"
             # A model without a MOTOR head has the same global and local features: they are trained once
             if ! grep -q '"global_is_last_hidden_state": true' "$info"; then
                 echo "logistic_local"
@@ -365,8 +399,9 @@ required_result_dirs() {
         case "$feature_set" in
             concatenated) echo "logistic" ;;
             global)
-                if [ "$combined" = "true" ] || [ ! -f "$info" ]; then echo "logistic_global"; else echo "logistic"; fi
+                if [ "$several" = "true" ] || [ ! -f "$info" ]; then echo "logistic_global"; else echo "logistic"; fi
                 ;;
+            task) echo "logistic_task" ;;
             local) echo "logistic_local" ;;
             all) echo "logistic" ;;
         esac
@@ -376,7 +411,7 @@ required_result_dirs() {
 # Succeeds when every result folder that is required has its metrics
 results_complete() {
     for result_dir in $(required_result_dirs "$1"); do
-        if [ ! -f "$1/$result_dir/metrics.json" ]; then
+        if [ ! -f "$1$RESULTS_SUBDIR/$result_dir/metrics.json" ]; then
             return 1
         fi
     done
@@ -413,8 +448,10 @@ log "  --torch_type=$TORCH_TYPE"
 log "  --report_to=$REPORT_TO"
 log "  --disable_sample_packing=$DISABLE_SAMPLE_PACKING"
 log "  --disable_combine_global_local=$DISABLE_COMBINE_GLOBAL_LOCAL"
+log "  --motor_task_features=$MOTOR_TASK_FEATURES"
 log "  --feature_sets=${FEATURE_SETS:-all}"
 log "  --local_block_scales=$LOCAL_BLOCK_SCALES"
+log "  --use_validation_patients=$USE_VALIDATION_PATIENTS"
 log "  --add_random_token=$ADD_RANDOM_TOKEN"
 log "  --include_demographics=$INCLUDE_DEMOGRAPHICS"
 log "  --preprocessing_batch_size=$PREPROCESSING_BATCH_SIZE"
@@ -466,6 +503,13 @@ if [ ! -s "$TEMP_COHORT_LIST" ]; then
     exit 1
 fi
 
+for entry in $(echo "$MOTOR_TASK_FEATURES" | tr ',' ' '); do
+    if ! grep -qx "${entry%%:*}" "$TEMP_COHORT_LIST"; then
+        log "ERROR: --motor_task_features names ${entry%%:*}, which is not a cohort"
+        exit 1
+    fi
+done
+
 # Display all cohorts that will be processed
 cohort_count=$(wc -l < "$TEMP_COHORT_LIST")
 log "Found $cohort_count cohorts to process:"
@@ -483,7 +527,7 @@ while read -r cohort_name; do
     if results_complete "$output_dir"; then
         log "Skipping cohort $cohort_name: results already exist in $output_dir"
         for result_dir in $(required_result_dirs "$output_dir"); do
-            log "$result_dir: $(cat "$output_dir/$result_dir/metrics.json")"
+            log "$result_dir: $(cat "$output_dir$RESULTS_SUBDIR/$result_dir/metrics.json")"
         done
         continue
     fi
@@ -535,6 +579,12 @@ while read -r cohort_name; do
             FEATURE_CMD="$FEATURE_CMD --combine_global_local_features false"
         else
             FEATURE_CMD="$FEATURE_CMD --combine_global_local_features true"
+        fi
+
+        motor_tasks=$(echo "$MOTOR_TASK_FEATURES" | tr ',' '\n' | grep "^$cohort_name:" | cut -d: -f2 | tr '+' ' ')
+        if [ -n "$motor_tasks" ]; then
+            log "MOTOR tasks asked for $cohort_name: $motor_tasks"
+            FEATURE_CMD="$FEATURE_CMD --motor_task_features $motor_tasks"
         fi
 
         if [ "$ADD_RANDOM_TOKEN" = "true" ]; then
@@ -616,12 +666,14 @@ while read -r cohort_name; do
         BLOCKWISE_ARGS="--local_block_scales $LOCAL_BLOCK_SCALES_ARGS"
     fi
     log "Starting model training for $cohort_name..."
-    log "Command: python -u -m cehrgpt.tools.linear_prob.train_with_cehrgpt_features --features_data_dir $output_dir --output_dir $output_dir --report_to $REPORT_TO --feature_sets ${FEATURE_SETS_ARGS:-all} $BLOCKWISE_ARGS"
+    log "Command: python -u -m cehrgpt.tools.linear_prob.train_with_cehrgpt_features --features_data_dir $output_dir --output_dir $output_dir$RESULTS_SUBDIR --report_to $REPORT_TO --feature_sets ${FEATURE_SETS_ARGS:-all} $BLOCKWISE_ARGS ${VALIDATION_DATASET_PATH:+--validation_dataset_path $VALIDATION_DATASET_PATH}"
 
     # shellcheck disable=SC2086 -- the feature sets and the scales are separate words
     python -u -m cehrgpt.tools.linear_prob.train_with_cehrgpt_features \
         --features_data_dir "$output_dir" \
-        --output_dir "$output_dir" \
+        --output_dir "$output_dir$RESULTS_SUBDIR" \
+        ${VALIDATION_DATASET_PATH:+--validation_dataset_path "$VALIDATION_DATASET_PATH"} \
+        ${VALIDATION_DATASET_PATH:+--wandb_run_name "$cohort_name/$MODEL_NAME/validation" --wandb_group "$MODEL_NAME"} \
         --report_to "$REPORT_TO" \
         --feature_sets ${FEATURE_SETS_ARGS:-all} $BLOCKWISE_ARGS \
         >> "$cohort_log" 2>&1
@@ -637,8 +689,8 @@ while read -r cohort_name; do
     for result_dir in $(required_result_dirs "$output_dir"); do
         log "Running meds-evaluation for logistic regression ($result_dir) for $cohort_name..."
         evaluation_output=$("$SCRIPT_DIR/run_meds_evaluation.sh" \
-            --output_dir="$output_dir/$result_dir/" \
-            "$output_dir/$result_dir/test_predictions" 2>&1)
+            --output_dir="$output_dir$RESULTS_SUBDIR/$result_dir/" \
+            "$output_dir$RESULTS_SUBDIR/$result_dir/test_predictions" 2>&1)
         evaluation_status=$?
         echo "$evaluation_output" >> "$cohort_log"
         if [ $evaluation_status -ne 0 ]; then

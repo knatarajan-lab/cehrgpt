@@ -383,7 +383,7 @@ class MotorTaskHead(nn.Module):
                 torch.log2(torch.tensor(self.task_prevalence_rates))
             )
 
-    def forward(self, x):
+    def forward(self, x, tasks=slice(None)):
         # Ensure scale is positive
         length = x.shape[0]
         # (num_visits_in_batch, motor_tte_vocab_size * motor_num_time_pieces)
@@ -391,7 +391,10 @@ class MotorTaskHead(nn.Module):
             length, self.motor_num_time_pieces, self.input_dim
         )
         x = self.norm(x)
-        x = f.linear(x, self.task_weights(), self.task_layer.bias) + self.task_time_bias
+        x = (
+            f.linear(x, self.task_weights()[tasks], self.task_layer.bias[tasks])
+            + self.task_time_bias[:, :, tasks]
+        )
         # lambda_p = f.softplus(x)
 
         # # Check for NaN values
@@ -399,6 +402,68 @@ class MotorTaskHead(nn.Module):
         #     logger.warning(f"NaN values found in scale_param. x: {x}")
         # # (num_visits_in_batch,  motor_num_time_pieces, motor_tte_vocab_size,)
         return x
+
+
+class MotorTaskEmbeddingHead(MotorTaskHead):
+    """
+    Combines the patient with each task before the time pieces.
+
+    The weights of task_layer are the task embeddings, so those of a trained MotorTaskHead can be loaded.
+    """
+
+    def __init__(
+        self,
+        input_dim,
+        motor_tte_vocab_size,
+        motor_num_time_pieces,
+        embedding_size,
+        **kwargs,
+    ):
+        super().__init__(
+            input_dim, motor_tte_vocab_size, motor_num_time_pieces, **kwargs
+        )
+        del self.final_layer
+        self.patient_layer = nn.Linear(input_dim, input_dim)
+        # Task weights are small, which would leave almost nothing of patient * task
+        self.task_norm = RMSNorm(input_dim)
+        # Together one linear layer on [patient; task; patient * task], without building the
+        # concatenation for every pair of a patient and a task
+        self.from_patient = nn.Linear(input_dim, embedding_size)
+        self.from_task = nn.Linear(input_dim, embedding_size, bias=False)
+        self.from_product = nn.Linear(input_dim, embedding_size, bias=False)
+        self.time_layer = nn.Linear(embedding_size, motor_num_time_pieces, bias=False)
+
+    def embed(self, x, tasks=slice(None)):
+        """The embedding of each patient for each task, (rows, tasks, embedding_size)."""
+        patient = self.norm(self.patient_layer(x))
+        task = self.task_norm(self.task_weights()[tasks])
+        return gelu_new(
+            self.from_patient(patient)[:, None]
+            + self.from_task(task)[None]
+            + self.from_product(patient[:, None] * task[None])
+        )
+
+    def forward(self, x, tasks=slice(None)):
+        # contiguous: on MPS, clamp and where return -inf for a transposed tensor in the loss
+        logits = self.time_layer(self.embed(x, tasks)).transpose(1, 2).contiguous()
+        return logits + self.task_layer.bias[tasks] + self.task_time_bias[:, :, tasks]
+
+
+def build_motor_head(config) -> MotorTaskHead:
+    kwargs = dict(
+        input_dim=config.n_embd,
+        motor_tte_vocab_size=config.motor_tte_vocab_size,
+        motor_num_time_pieces=config.motor_num_time_pieces,
+        task_prevalence_rates=config.motor_task_prevalence_rates,
+        pretrained_task_dim=(
+            config.pretrained_embedding_dim if config.tie_motor_task_embeddings else None
+        ),
+    )
+    if config.motor_task_embedding:
+        return MotorTaskEmbeddingHead(
+            embedding_size=config.motor_task_embedding_size, **kwargs
+        )
+    return MotorTaskHead(**kwargs)
 
 
 class VisitTimeToEventHead(nn.Module):
@@ -1802,17 +1867,7 @@ class CEHRGPT2LMHeadModel(CEHRGPTPreTrainedModel):
         self.linear_prob = (
             None if self.config.motor_head_on_decoder else LinearProbModule(self.config)
         )
-        self.motor_tte = MotorTaskHead(
-            input_dim=self.config.n_embd,
-            motor_tte_vocab_size=self.config.motor_tte_vocab_size,
-            motor_num_time_pieces=self.config.motor_num_time_pieces,
-            task_prevalence_rates=getattr(self.config, "motor_task_prevalence_rates", None),
-            pretrained_task_dim=(
-                self.config.pretrained_embedding_dim
-                if self.config.tie_motor_task_embeddings
-                else None
-            ),
-        )
+        self.motor_tte = build_motor_head(self.config)
 
     def prepare_inputs_for_generation(
         self,
@@ -1947,7 +2002,19 @@ class CEHRGPT2LMHeadModel(CEHRGPTPreTrainedModel):
     def motor_nll_loss(self, *args, **kwargs):
         # A named range, so a GPU profile shows how much of a step the MOTOR loss takes
         with torch.profiler.record_function("motor_loss"):
-            return self._motor_nll_loss(*args, **kwargs)
+            if not self.config.motor_task_embedding:
+                return self._motor_nll_loss(*args, **kwargs)
+            # The embeddings of all tasks do not fit in memory at once: a random group of tasks
+            # estimates the loss in training, the groups add up to the whole loss in evaluation
+            num_tasks = self.config.motor_tte_vocab_size
+            order = torch.randperm if self.training else torch.arange
+            groups = order(num_tasks, device=self.motor_tte.task_layer.weight.device).split(
+                self.config.motor_num_sampled_tasks
+            )
+            if self.training:
+                scale = num_tasks / len(groups[0])
+                return scale * self._motor_nll_loss(*args, tasks=groups[0], **kwargs)
+            return sum(self._motor_nll_loss(*args, tasks=g, **kwargs) for g in groups)
 
     def _motor_nll_loss(
         self,
@@ -1958,6 +2025,7 @@ class CEHRGPT2LMHeadModel(CEHRGPTPreTrainedModel):
         motor_censor_times,
         motor_tte_task_indicators,
         motor_end_index,
+        tasks=slice(None),
     ):
         """
         Computes the negative log-likelihood (NLL) loss using the LogNormal distribution.
@@ -1982,6 +2050,8 @@ class CEHRGPT2LMHeadModel(CEHRGPTPreTrainedModel):
             device=hidden_states.device,
         )
         event_indicators[motor_row_indices, motor_col_indices] = True
+        time_vectors = time_vectors[:, tasks]
+        event_indicators = event_indicators[:, tasks]
 
         event_indicators_3d = event_indicators[:, None, :]
 
@@ -2018,7 +2088,7 @@ class CEHRGPT2LMHeadModel(CEHRGPTPreTrainedModel):
             (-1, self.config.n_embd)
         )
         # Get Exponential parameters from model
-        time_dependent_logits = self.motor_tte(tte_features)
+        time_dependent_logits = self.motor_tte(tte_features, tasks)
 
         # Compute event loss
         # Calculate the accumulative hazard

@@ -58,6 +58,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -67,8 +68,10 @@ import pyarrow.parquet as pq
 import torch
 
 from cehrgpt.models.config import CEHRGPTConfig
-from cehrgpt.models.hf_cehrgpt import MotorTaskHead
+from cehrgpt.models.hf_cehrgpt import MotorTaskHead, build_motor_head
 from cehrgpt.tokenization.tokenization_cehrgpt import CehrGptTokenizer
+from cehrgpt.tools.linear_prob.feature_io import read_feature_info
+from cehrgpt.tools.linear_prob.train_with_cehrgpt_features import read_validation_ids, validation_summary
 
 LOG = logging.getLogger(__name__)
 HEAD_PREFIX = "motor_tte."
@@ -133,15 +136,7 @@ def load_motor_head(model_path: str) -> Tuple[MotorTaskHead, CEHRGPTConfig, List
         raise ValueError(
             f"config.motor_time_bins has {len(bins)} edges for {config.motor_num_time_pieces} time pieces"
         )
-    head = MotorTaskHead(
-        input_dim=config.n_embd,
-        motor_tte_vocab_size=config.motor_tte_vocab_size,
-        motor_num_time_pieces=config.motor_num_time_pieces,
-        # a tied head computes its task weights from the saved task embeddings
-        pretrained_task_dim=(
-            config.pretrained_embedding_dim if config.tie_motor_task_embeddings else None
-        ),
-    )
+    head = build_motor_head(config)
     head.load_state_dict(load_head_state(model_path))
     return head.eval(), config, bins
 
@@ -214,15 +209,8 @@ class MotorPredictor:
     @torch.no_grad()
     def log2_hazards(self, features: torch.Tensor, task_indices: Sequence[int]) -> torch.Tensor:
         """The head's output for the chosen tasks only, (rows, pieces, len(task_indices))."""
-        head = self.head
-        rows = features.shape[0]
-        x = head.final_layer(features).reshape(rows, head.motor_num_time_pieces, head.input_dim)
-        x = head.norm(x)
         index = torch.as_tensor(list(task_indices), dtype=torch.long, device=self.device)
-        weight = head.task_weights()[index]  # (tasks, dim)
-        bias = head.task_layer.bias[index]
-        time_bias = head.task_time_bias[:, :, index]  # (1, pieces, tasks)
-        return x @ weight.T + bias + time_bias
+        return self.head(features, index)
 
     @torch.no_grad()
     def probabilities(
@@ -532,40 +520,80 @@ def combine_probabilities(
     return -np.expm1(np.log1p(-np.clip(probabilities, 0.0, 1.0 - 1e-12)).sum(axis=1))
 
 
-def cv_roc_auc(labels: np.ndarray, scores: np.ndarray, subject_ids: np.ndarray) -> Optional[float]:
+def cv_roc_auc(
+    labels: np.ndarray, scores: np.ndarray, subject_ids: np.ndarray, validation_ids: Optional[np.ndarray] = None
+) -> Optional[float]:
     """
     The mean AUROC over the folds that the linear probe picks C with, to compare with its cv_roc_auc.
 
     The folds depend on the subjects and their labels only, so the features folder of the probe's
-    training split gives the probe's folds. None when the folds cannot be made or one has a single class.
+    training split gives the probe's folds. With validation_ids, the AUROC of these subjects. None when the folds cannot be made or one has a single class.
     """
     from sklearn.metrics import roc_auc_score
 
-    from cehrgpt.tools.linear_prob.train_with_cehrgpt_features import cv_folds
-
     labels = np.asarray(labels).astype(int)
-    # an empty namespace: the default folds and seed of the probe
-    try:
-        folds = cv_folds(labels, subject_ids, argparse.Namespace())
-    except ValueError:  # fewer subjects or samples of a class than folds
-        return None
-    if any(labels[test].min() == labels[test].max() for _, test in folds):
+    folds = probe_folds(labels, subject_ids, validation_ids)
+    if folds is None:
         return None
     return float(np.mean([roc_auc_score(labels[test], scores[test]) for _, test in folds]))
 
 
-def global_features(features: np.ndarray, hidden_size: int) -> np.ndarray:
+def probe_folds(labels: np.ndarray, subject_ids: np.ndarray, validation_ids: Optional[np.ndarray] = None):
+    """The folds of the linear probe, None when they cannot be made or one has a single class."""
+    from cehrgpt.tools.linear_prob.train_with_cehrgpt_features import cv_folds
+
+    # an empty namespace: the default folds and seed of the probe
+    try:
+        folds = cv_folds(labels, subject_ids, argparse.Namespace(), validation_ids)
+    except ValueError:  # fewer subjects or samples of a class than folds
+        return None
+    if any(labels[test].min() == labels[test].max() for _, test in folds):
+        return None
+    return folds
+
+
+def cv_log_loss(
+    labels: np.ndarray, probabilities: np.ndarray, subject_ids: np.ndarray, validation_ids: Optional[np.ndarray] = None
+) -> Optional[Dict[str, float]]:
+    """
+    The mean log loss over the folds of cv_roc_auc, to compare with the cv_log_loss of the linear probe.
+
+    recalibrated rescales the logits with a slope and an intercept fitted on the other folds: the head does not know
+    how common the outcome is in this cohort, which the raw loss penalizes and the AUROC does not.
+    """
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import log_loss
+
+    labels = np.asarray(labels).astype(int)
+    folds = probe_folds(labels, subject_ids, validation_ids)
+    if folds is None:
+        return None
+    p = np.clip(np.asarray(probabilities, dtype=np.float64), 1e-12, 1 - 1e-12)
+    logits = np.log(p / (1 - p))[:, None]
+    raw, recalibrated = [], []
+    for train, test in folds:
+        calibration = LogisticRegression(penalty=None).fit(logits[train], labels[train])
+        raw.append(log_loss(labels[test], p[test]))
+        recalibrated.append(log_loss(labels[test], calibration.predict_proba(logits[test])[:, 1]))
+    return {"raw": float(np.mean(raw)), "recalibrated": float(np.mean(recalibrated))}
+
+
+def saved_task_size(features_folder: str) -> int:
+    """The width of the embeddings for MOTOR tasks in the vectors of a features_with_label/<split>_features folder."""
+    info = read_feature_info(Path(features_folder).expanduser().parent.parent)
+    return info.get("task_size", 0) if info else 0
+
+
+def global_features(features: np.ndarray, hidden_size: int, task_size: int = 0) -> np.ndarray:
     """
     The linear probing state, which is what the MOTOR head reads, out of the saved feature vectors.
 
     The extraction saves that state alone (the hidden size) or followed by the last-token state of
     the base model ([global | local], twice the hidden size, see write_feature_info); the first
-    half is then the one the head was trained on.
+    half is then the one the head was trained on. Embeddings for MOTOR tasks, task_size wide, follow it.
     """
     width = features.shape[1]
-    if width == hidden_size:
-        return features
-    if width == 2 * hidden_size:
+    if width - task_size in (hidden_size, 2 * hidden_size):
         return features[:, :hidden_size]
     raise ValueError(
         f"The features are {width}-dimensional, which is neither the model's hidden size {hidden_size} "
@@ -588,13 +616,14 @@ def load_features_and_labels(
     total = sum(pq.ParquetFile(f).metadata.num_rows for f in files)
     fraction = 1.0 if not max_rows else min(1.0, max_rows / max(total, 1))
     rng = np.random.RandomState(seed)
+    task_size = saved_task_size(folder)
     features, labels = [], []
     for batch in iter_feature_batches(folder, 8192, [label_column]):
         if label_column not in batch:
             raise ValueError(f"The training features have no column {label_column!r}")
         keep = rng.rand(len(batch["features"])) < fraction if fraction < 1.0 else np.ones(len(batch["features"]), bool)
         kept = batch["features"][keep]
-        features.append(global_features(kept, hidden_size) if hidden_size else kept)
+        features.append(global_features(kept, hidden_size, task_size) if hidden_size else kept)
         labels.append(batch[label_column][keep])
     return np.concatenate(features), np.concatenate(labels).astype(int)
 
@@ -722,6 +751,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
     outcome_window = parse_window(args.outcome_window) if args.outcome_window else windows[0]
     if outcome and outcome_window not in windows:
         windows.append(outcome_window)
+    task_size = saved_task_size(args.features_folder)
     tasks = resolve_tasks(tokenizer, names, concepts)
     task_indices = [index for index, _, _ in tasks]
     outcome_columns = [concepts.index(c) for c in outcome]
@@ -746,7 +776,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
                     "The features are %s wide, the global and the local states combined: the first %s "
                     "(the global state) are used", saved_width, config.n_embd,
                 )
-        features = global_features(batch["features"], config.n_embd)
+        features = global_features(batch["features"], config.n_embd, task_size)
         gap = torch.from_numpy(np.array(batch[args.gap_days_column], dtype=np.float32)) if args.gap_days_column else None
         if gap is None and args.gap_days:
             gap = torch.full((features.shape[0],), float(args.gap_days))
@@ -804,6 +834,8 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
     if outcome:
         probabilities_of_outcome = np.concatenate(outcome_probabilities)
         labels_of_outcome = np.concatenate(outcome_labels)
+        subjects = np.concatenate(outcome_subjects)
+        validation_ids = read_validation_ids(args.validation_dataset_path) if args.validation_dataset_path else None
         combined = combine_probabilities(probabilities_of_outcome, args.combine, args.num_trials, args.seed)
         sampled_events = None
         if args.combine == "sampled" and probabilities_of_outcome.shape[1] > 1:
@@ -826,7 +858,8 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
             "window_days": window_name(outcome_window),
             "combine": args.combine if len(outcome) > 1 else "single task",
             "zero_shot": evaluate_predictions(labels_of_outcome, combined),
-            "zero_shot_cv_roc_auc": cv_roc_auc(labels_of_outcome, combined, np.concatenate(outcome_subjects)),
+            "zero_shot_cv_roc_auc": cv_roc_auc(labels_of_outcome, combined, subjects, validation_ids),
+            "zero_shot_cv_log_loss": cv_log_loss(labels_of_outcome, combined, subjects, validation_ids),
             "num_trials": args.num_trials if args.combine == "sampled" and len(outcome) > 1 else None,
             "zero_shot_by_mean_events": (
                 evaluate_predictions(labels_of_outcome, sampled_events, is_probability=False) if sampled_events is not None else None
@@ -841,6 +874,11 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
                 args.baseline_train_features, args.label_column,
                 np.concatenate(outcome_features), labels_of_outcome, args.baseline_max_rows,
                 hidden_size=config.n_embd,
+            )
+        if validation_ids is not None and outcome_metrics["zero_shot_cv_roc_auc"] is not None:
+            held_out = np.isin(subjects, validation_ids)
+            outcome_metrics["validation"] = validation_summary(
+                labels_of_outcome[held_out], combined[held_out], subjects[held_out]
             )
         metrics["outcome"] = outcome_metrics
     with open(os.path.join(args.output_dir, "metrics.json"), "w") as f:
@@ -871,6 +909,7 @@ def create_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--combine", choices=["independent_or", "max", "sampled"], default="independent_or", help="How the probabilities of several outcome concepts become the probability of any of them. sampled draws every task as an independent yes/no over --num_trials trials and adds up the events: it estimates the same value as independent_or, with sampling noise")
     parser.add_argument("--num_trials", type=int, default=100, help="With --combine sampled: the number of trials")
     parser.add_argument("--seed", type=int, default=0, help="With --combine sampled: the random seed")
+    parser.add_argument("--validation_dataset_path", default=None, help="The tokenized dataset of pretraining: zero_shot_cv_roc_auc is then the AUROC of the patients of its validation split, as in the linear probe with the same option. Give the features of the training split, which has these patients")
     parser.add_argument("--baseline_train_features", default=None, help="Features of the training split: a logistic regression is fitted on their global state (what the head reads) and evaluated on the same rows, to compare with the zero-shot result")
     parser.add_argument("--baseline_max_rows", type=int, default=200_000, help="Rows of the training features used by the baseline")
     parser.add_argument("--batch_size", type=int, default=4096)

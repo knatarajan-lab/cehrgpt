@@ -168,6 +168,9 @@ class CEHRGPTConfig(PretrainedConfig):
         freeze_cehrgpt_generation_model=False,
         linear_prob_n_layer=None,
         motor_head_on_decoder=False,
+        motor_task_embedding=False,
+        motor_task_embedding_size=768,
+        motor_num_sampled_tasks=256,
         motor_ancestor_tasks=False,
         motor_tte_vocab_size=None,
         motor_time_to_event_weight=1.0,
@@ -284,6 +287,9 @@ class CEHRGPTConfig(PretrainedConfig):
         # Ablation: put the MOTOR head on the decoder's final hidden state, next to the
         # language-model head, instead of on a cross-attention (linear probe) stack
         self.motor_head_on_decoder = motor_head_on_decoder
+        self.motor_task_embedding = motor_task_embedding
+        self.motor_task_embedding_size = motor_task_embedding_size
+        self.motor_num_sampled_tasks = motor_num_sampled_tasks
         # Which of the tokenizer's MOTOR task lists the task head was trained on
         self.motor_ancestor_tasks = motor_ancestor_tasks
         self.freeze_cehrgpt_generation_model = freeze_cehrgpt_generation_model

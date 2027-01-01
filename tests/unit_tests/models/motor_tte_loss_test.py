@@ -161,6 +161,41 @@ class MotorNllLossGuardrailTest(unittest.TestCase):
         self.assertEqual(restored.motor_max_log2_cumulative_hazard, 8.0)
 
 
+class MotorTaskEmbeddingLossTest(unittest.TestCase):
+    def test_matches_a_loop_over_patients_and_tasks(self):
+        model = build_model(
+            motor_task_embedding=True,
+            motor_task_embedding_size=16,
+            motor_num_sampled_tasks=3,
+        )
+        with torch.no_grad():
+            model.motor_tte.task_layer.bias.copy_(-12.0 - torch.arange(MOTOR_VOCAB))
+        inputs = make_motor_inputs()
+        censor_times = (30.0, 400.0, 5000.0)
+        events = {(0, 3): 2.0, (1, 0): 100.0, (2, 5): 3000.0}
+        logits = model.motor_tte(inputs["hidden_states"][0, :3]).tolist()
+
+        def mean_loss(tasks):
+            total = 0.0
+            for row, censor_time in enumerate(censor_times):
+                for task in tasks:
+                    end = events.get((row, task), censor_time)
+                    for piece, start in enumerate(TIME_BINS[:-1]):
+                        rate = 2 ** logits[row][piece][task]
+                        total += rate * max(min(end, TIME_BINS[piece + 1]) - start, 0)
+                        if (row, task) in events and start <= end < TIME_BINS[piece + 1]:
+                            total -= math.log(rate)
+            return total / (len(censor_times) * len(tasks))
+
+        loss = model.eval().motor_nll_loss(**inputs).item()
+        self.assertAlmostEqual(loss, mean_loss(range(MOTOR_VOCAB)), places=4)
+        torch.manual_seed(5)
+        sampled = torch.randperm(MOTOR_VOCAB)[:3].tolist()
+        torch.manual_seed(5)
+        loss = model.train().motor_nll_loss(**inputs).item()
+        self.assertAlmostEqual(loss, mean_loss(sampled), places=4)
+
+
 class MotorTaskPrevalenceBiasTest(unittest.TestCase):
     def test_a_new_model_starts_at_the_task_rates_and_a_loaded_one_keeps_its_bias(self):
         rates = [2.0 ** -(i + 1) for i in range(MOTOR_VOCAB)]

@@ -114,6 +114,18 @@ class ResolveFeatureSetsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "describes"):
             resolve_feature_sets(None, 5, COMBINED)
 
+    def test_task_embeddings_are_between_the_global_and_the_local_features(self):
+        with tempfile.TemporaryDirectory() as folder:
+            both, no_local = (
+                write_feature_info(
+                    Path(folder), width, combined, global_is_last_hidden_state=False, motor_tasks=["1", "2"], task_size=10
+                )
+                for width, combined in ((22, True), (16, False))
+            )
+        blocks = {"concatenated": None, "global": slice(0, 6), "task": slice(6, 16)}
+        self.assertEqual(resolve_feature_sets(None, 22, both), {**blocks, "local": slice(16, 22)})
+        self.assertEqual(resolve_feature_sets(None, 16, no_local), blocks)
+
     def test_the_info_file_round_trips(self):
         with tempfile.TemporaryDirectory() as folder:
             self.assertIsNone(read_feature_info(Path(folder)))
