@@ -12,8 +12,8 @@ import pandas as pd
 import polars as pl
 import pyarrow.dataset as pa_dataset
 from sklearn.linear_model import LogisticRegressionCV
-from sklearn.model_selection import StratifiedGroupKFold
-from sklearn.metrics import auc, precision_recall_curve, roc_auc_score
+from sklearn.model_selection import StratifiedGroupKFold, check_cv
+from sklearn.metrics import auc, log_loss, precision_recall_curve, roc_auc_score
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from cehrgpt.tools.linear_prob.feature_io import (
@@ -87,6 +87,13 @@ def best_cv_roc_auc(model: LogisticRegressionCV) -> float:
     """The cross-validated ROC-AUC of the C that the model picked (the mean over the folds)."""
     scores = next(iter(model.scores_.values()))  # (folds, Cs), one entry for a binary label
     return float(scores.mean(axis=0).max())
+
+
+def held_out_logits(model: LogisticRegressionCV, features: np.ndarray, folds) -> List[np.ndarray]:
+    """The logits of each fold's held-out samples with the C that the model picked, from the fit without them."""
+    best_c = next(iter(model.scores_.values())).mean(axis=0).argmax()
+    coefficients = next(iter(model.coefs_paths_.values()))[:, best_c]  # the intercept is the last one
+    return [features[test] @ c[:-1] + c[-1] for (_, test), c in zip(folds, coefficients)]
 
 
 def order_samples(df: pd.DataFrame, seed: int = DEFAULT_SEED) -> pd.DataFrame:
@@ -336,16 +343,17 @@ def train_feature_set(
             # the scales are part of the model: the test features are scaled the same way
             model.block_scales_ = best_scales
             model.cv_roc_auc_by_scales_ = cv_by_scales
+        # model is refit on all the subjects: score the held-out ones with the fits that did not see them
+        features = scale_blocks(train_dataset["features"], block_columns, best_scales)
+        labels, subject_ids = train_dataset["boolean_value"], train_dataset["subject_id"]
+        folds = list(check_cv(folds, labels, classifier=True).split(features, labels))
+        logits = held_out_logits(model, features, folds)
+        model.cv_log_loss_ = float(
+            np.mean([log_loss(labels[test], 1 / (1 + np.exp(-z))) for (_, test), z in zip(folds, logits)])
+        )
         if data["validation_ids"] is not None:
-            # model is refit on all the subjects: score the validation ones with the fit that did not see them
             held_out = folds[0][1]
-            best_c = next(iter(model.scores_.values()))[0].argmax()
-            coefficients = next(iter(model.coefs_paths_.values()))[0, best_c]  # the intercept is the last one
-            features = scale_blocks(train_dataset["features"], block_columns, best_scales)
-            labels, subject_ids = train_dataset["boolean_value"], train_dataset["subject_id"]
-            model.validation_ = validation_summary(
-                labels[held_out], features[held_out] @ coefficients[:-1] + coefficients[-1], subject_ids[held_out]
-            )
+            model.validation_ = validation_summary(labels[held_out], logits[0], subject_ids[held_out])
         with open(logistic_model_file, "wb") as f:
             pickle.dump(model, f)
 
@@ -383,6 +391,8 @@ def train_feature_set(
         "pr_auc": pr_auc,
         # how C was picked, to compare the cross-validated ROC-AUC with the test one
         "cv_roc_auc": best_cv_roc_auc(model),
+        # None for a saved model from before it was computed
+        "cv_log_loss": getattr(model, "cv_log_loss_", None),
         "C": float(model.C_[0]),
         "cv": "stratified" if getattr(args, "disable_group_cv_by_subject", False) else "grouped by subject",
     }

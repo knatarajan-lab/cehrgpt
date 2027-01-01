@@ -531,9 +531,17 @@ def cv_roc_auc(
     """
     from sklearn.metrics import roc_auc_score
 
+    labels = np.asarray(labels).astype(int)
+    folds = probe_folds(labels, subject_ids, validation_ids)
+    if folds is None:
+        return None
+    return float(np.mean([roc_auc_score(labels[test], scores[test]) for _, test in folds]))
+
+
+def probe_folds(labels: np.ndarray, subject_ids: np.ndarray, validation_ids: Optional[np.ndarray] = None):
+    """The folds of the linear probe, None when they cannot be made or one has a single class."""
     from cehrgpt.tools.linear_prob.train_with_cehrgpt_features import cv_folds
 
-    labels = np.asarray(labels).astype(int)
     # an empty namespace: the default folds and seed of the probe
     try:
         folds = cv_folds(labels, subject_ids, argparse.Namespace(), validation_ids)
@@ -541,7 +549,33 @@ def cv_roc_auc(
         return None
     if any(labels[test].min() == labels[test].max() for _, test in folds):
         return None
-    return float(np.mean([roc_auc_score(labels[test], scores[test]) for _, test in folds]))
+    return folds
+
+
+def cv_log_loss(
+    labels: np.ndarray, probabilities: np.ndarray, subject_ids: np.ndarray, validation_ids: Optional[np.ndarray] = None
+) -> Optional[Dict[str, float]]:
+    """
+    The mean log loss over the folds of cv_roc_auc, to compare with the cv_log_loss of the linear probe.
+
+    recalibrated rescales the logits with a slope and an intercept fitted on the other folds: the head does not know
+    how common the outcome is in this cohort, which the raw loss penalizes and the AUROC does not.
+    """
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import log_loss
+
+    labels = np.asarray(labels).astype(int)
+    folds = probe_folds(labels, subject_ids, validation_ids)
+    if folds is None:
+        return None
+    p = np.clip(np.asarray(probabilities, dtype=np.float64), 1e-12, 1 - 1e-12)
+    logits = np.log(p / (1 - p))[:, None]
+    raw, recalibrated = [], []
+    for train, test in folds:
+        calibration = LogisticRegression(penalty=None).fit(logits[train], labels[train])
+        raw.append(log_loss(labels[test], p[test]))
+        recalibrated.append(log_loss(labels[test], calibration.predict_proba(logits[test])[:, 1]))
+    return {"raw": float(np.mean(raw)), "recalibrated": float(np.mean(recalibrated))}
 
 
 def saved_task_size(features_folder: str) -> int:
@@ -825,6 +859,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
             "combine": args.combine if len(outcome) > 1 else "single task",
             "zero_shot": evaluate_predictions(labels_of_outcome, combined),
             "zero_shot_cv_roc_auc": cv_roc_auc(labels_of_outcome, combined, subjects, validation_ids),
+            "zero_shot_cv_log_loss": cv_log_loss(labels_of_outcome, combined, subjects, validation_ids),
             "num_trials": args.num_trials if args.combine == "sampled" and len(outcome) > 1 else None,
             "zero_shot_by_mean_events": (
                 evaluate_predictions(labels_of_outcome, sampled_events, is_probability=False) if sampled_events is not None else None

@@ -8,12 +8,12 @@ import numpy as np
 import pandas as pd
 from datasets import Dataset, DatasetDict
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import log_loss, roc_auc_score
 from sklearn.preprocessing import StandardScaler
 
 from cehrgpt.tools.linear_prob import train_with_cehrgpt_features as train
 from cehrgpt.tools.linear_prob.feature_io import write_feature_info
-from cehrgpt.tools.zero_shot_motor_predictions import cv_roc_auc
+from cehrgpt.tools.zero_shot_motor_predictions import cv_log_loss, cv_roc_auc
 
 from .linear_prob_feature_sets_test import HIDDEN, make_args, metrics_of, write_split
 
@@ -130,6 +130,27 @@ class BlockwiseTest(unittest.TestCase):
         # the zero-shot tool scores the same patients
         actual = cv_roc_auc(y, x[:, 0], np.arange(400), train.read_validation_ids(path))
         self.assertAlmostEqual(actual, roc_auc_score(y[held_out], x[held_out, 0]))
+
+    def test_the_log_loss_is_that_of_the_folds_held_out(self):
+        self.combined(informative=slice(0, 1))
+        train.main(make_args(self.root, feature_sets=["global"], local_block_scales=[0.5]))
+        metrics = metrics_of(self.root, "logistic_blockwise")
+        frame = pd.read_parquet(self.root / "features_with_label" / "train_features")
+        x, y = StandardScaler().fit_transform(np.stack(frame["features"])), frame["boolean_value"].to_numpy()
+        zero_shot = np.exp(x[:, 0] - 5) / (1 + np.exp(x[:, 0] - 5))  # ranks well, far too low
+        x[:, HIDDEN:] *= 0.5
+        probe, raw, recalibrated = [], [], []
+        for fit, held_out in train.cv_folds(y, np.arange(400), argparse.Namespace()):
+            model = LogisticRegression(C=metrics["C"], max_iter=1000).fit(x[fit], y[fit])
+            probe.append(log_loss(y[held_out], model.predict_proba(x[held_out])[:, 1]))
+            raw.append(log_loss(y[held_out], zero_shot[held_out]))
+            model = LogisticRegression(C=1e9).fit(x[fit, :1], y[fit])
+            recalibrated.append(log_loss(y[held_out], model.predict_proba(x[held_out, :1])[:, 1]))
+        self.assertAlmostEqual(metrics["cv_log_loss"], np.mean(probe), places=3)
+        actual = cv_log_loss(y, zero_shot, np.arange(400))
+        self.assertAlmostEqual(actual["raw"], np.mean(raw), places=6)
+        self.assertAlmostEqual(actual["recalibrated"], np.mean(recalibrated), places=4)
+        self.assertLess(actual["recalibrated"], actual["raw"])
 
     def test_blockwise_needs_combined_features(self):
         write_split(self.root, "train", 100, 0, HIDDEN, slice(0, HIDDEN))
