@@ -446,12 +446,13 @@ def main(args):
         for split, folder in (("train", train_dir), ("test", test_dir)):
             logits = zero_shot_logits(args, folder, output_dir / "zero_shot" / split, data[f"feature_{split}"])
             data[f"{split}_vectors"] = np.hstack([data[f"{split}_vectors"], logits])
-        # the score takes the place of the global features as what the others are weighed against
+        # the global features keep a scale of 1 unless --global_block_scales says otherwise
         block_columns = {GLOBAL: slice(0, block_columns[LOCAL].start), **block_columns}
+        scales = {GLOBAL: getattr(args, "global_block_scales", None) or [1.0], LOCAL: block_scales}
         train_feature_set(
             args, ZERO_SHOT, None, data, features_data_dir, output_dir,
             {**block_columns, ZERO_SHOT: slice(num_features, num_features + 1)},
-            {**{block: block_scales for block in block_columns}, ZERO_SHOT: [getattr(args, "zero_shot_scale", ZERO_SHOT_SCALE)]},
+            {**scales, ZERO_SHOT: [getattr(args, "zero_shot_scale", ZERO_SHOT_SCALE)]},
         )
 
 
@@ -519,7 +520,15 @@ if __name__ == "__main__":
         help="Also train on the zero-shot score of the MOTOR head of --model_path next to the embeddings, written to "
         "logistic_zero_shot/: the window in days and the concepts of the outcome, e.g. 365 316866, as --outcome_window "
         "and --outcome_concepts of zero_shot_motor_predictions. The score is hardly penalized "
-        "(--zero_shot_scale), and the global and the local features are each multiplied by one of --local_block_scales",
+        "(--zero_shot_scale), the local features are multiplied by one of --local_block_scales and the global "
+        "ones by one of --global_block_scales",
+    )
+    parser.add_argument(
+        "--global_block_scales",
+        type=float,
+        nargs="+",
+        default=[1.0],
+        help="With --zero_shot_task: the scales that the global features are tried at (default: 1)",
     )
     parser.add_argument(
         "--zero_shot_scale",
