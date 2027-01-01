@@ -90,17 +90,6 @@ def stack_features(df: pd.DataFrame) -> np.ndarray:
     return np.stack(df["features"].apply(lambda x: np.array(x).flatten()))
 
 
-def read_zero_shot_logits(path: str, df: pd.DataFrame) -> np.ndarray:
-    """The logits of the outcome_scores.parquet of zero_shot_motor_predictions for the samples of df, (rows, 1)."""
-    keys = ["subject_id", "prediction_time_posix"]
-    scores = pd.read_parquet(path).drop_duplicates(keys).set_index(keys)["probability"]
-    p = scores.reindex(pd.MultiIndex.from_frame(df[keys])).to_numpy(dtype=np.float64)
-    if np.isnan(p).any():
-        raise ValueError(f"{np.isnan(p).sum()} of the {len(p)} samples have no zero-shot score in {path}")
-    p = np.clip(p, 1e-12, 1 - 1e-12)
-    return np.log(p / (1 - p))[:, None]
-
-
 def prepare_dataset(
     df: pd.DataFrame,
     feature_processor: Dict[str, Union[StandardScaler, OneHotEncoder]],
@@ -422,11 +411,11 @@ def main(args):
         block_columns = resolve_feature_sets([LOCAL], num_features, info, getattr(args, "hidden_size", None))
     blockwise_dir = variant_paths(output_dir, BLOCKWISE, False)[1]
     train_blockwise = bool(block_scales) and not (blockwise_dir / "metrics.json").exists()
-    zero_shot_scores = getattr(args, "zero_shot_scores", None)
+    zero_shot_task = getattr(args, "zero_shot_task", None)
     zero_shot_dir = variant_paths(output_dir, ZERO_SHOT, False)[1]
-    train_zero_shot = bool(zero_shot_scores) and not (zero_shot_dir / "metrics.json").exists()
-    if train_zero_shot and not block_scales:
-        raise ValueError("--zero_shot_scores needs --local_block_scales, the weights of the embeddings next to the score")
+    train_zero_shot = bool(zero_shot_task) and not (zero_shot_dir / "metrics.json").exists()
+    if train_zero_shot and not (block_scales and args.model_path):
+        raise ValueError("--zero_shot_task needs --model_path and --local_block_scales")
     if not pending and not train_blockwise and not train_zero_shot:
         return
 
@@ -452,8 +441,10 @@ def main(args):
             {block: block_scales for block in block_columns},
         )
     if train_zero_shot:
-        for split, path in zip(("train", "test"), zero_shot_scores):
-            logits = read_zero_shot_logits(path, data[f"feature_{split}"])
+        from cehrgpt.tools.linear_prob.zero_shot_feature import zero_shot_logits
+
+        for split, folder in (("train", train_dir), ("test", test_dir)):
+            logits = zero_shot_logits(args, folder, output_dir / "zero_shot" / split, data[f"feature_{split}"])
             data[f"{split}_vectors"] = np.hstack([data[f"{split}_vectors"], logits])
         # the score takes the place of the global features as what the others are weighed against
         block_columns = {GLOBAL: slice(0, block_columns[LOCAL].start), **block_columns}
@@ -522,14 +513,16 @@ if __name__ == "__main__":
         "0 is the global features alone and 1 the concatenated ones",
     )
     parser.add_argument(
-        "--zero_shot_scores",
-        nargs=2,
-        metavar=("TRAIN", "TEST"),
-        help="Also train on the zero-shot score of the MOTOR head next to the embeddings, written to "
-        "logistic_zero_shot/: the outcome_scores.parquet of zero_shot_motor_predictions for the train and for the test "
-        "features. The score is hardly penalized, and the global and the local features are each multiplied by one of "
-        "--local_block_scales",
+        "--zero_shot_task",
+        nargs="+",
+        metavar=("WINDOW", "CONCEPT"),
+        help="Also train on the zero-shot score of the MOTOR head of --model_path next to the embeddings, written to "
+        "logistic_zero_shot/: the window in days and the concepts of the outcome, e.g. 365 316866, as --outcome_window "
+        "and --outcome_concepts of zero_shot_motor_predictions. The score is hardly penalized, and the global and the "
+        "local features are each multiplied by one of --local_block_scales",
     )
+    parser.add_argument("--model_path", help="The model that the features were extracted with, for --zero_shot_task")
+    parser.add_argument("--tokenizer_path", help="Its tokenizer (default: --model_path)")
     parser.add_argument(
         "--hidden_size",
         type=int,

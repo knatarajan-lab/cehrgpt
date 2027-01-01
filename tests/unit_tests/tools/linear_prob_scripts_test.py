@@ -296,6 +296,18 @@ class SkipFeatureExtractionTest(unittest.TestCase):
         self.assertIn("--feature_sets concatenated", training[0])
         self.assertIn("Skipping cohort done", result.stdout)
 
+    def test_each_cohort_gets_its_own_zero_shot_task(self):
+        for cohort in ("HTN", "HTN_old", "ICU"):
+            info = {"layout": ["global", "local"], "global_is_last_hidden_state": False}
+            (self.features(cohort) / "feature_info.json").write_text(json.dumps(info))
+        tasks = self.root / "tasks.txt"
+        tasks.write_text("HTN_old 30 9201 262\nHTN 365 316866\n")
+        self.run_script("--model_name=my_model", f"--zero_shot_tasks={tasks}", f"--model_path={self.root}")
+        training = {c.split(f"{self.out}/")[1].split("/")[0]: c for c in self.calls() if "train_with_cehrgpt" in c}
+        self.assertIn("--zero_shot_task 365 316866", training["HTN"])
+        self.assertIn("--zero_shot_task 30 9201 262", training["HTN_old"])
+        self.assertNotIn("--zero_shot_task", training["ICU"])
+
     def test_no_features_at_all_is_an_error(self):
         result = self.run_script("--model_name=my_model")
         self.assertEqual(result.returncode, 1)
