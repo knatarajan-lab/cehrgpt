@@ -21,8 +21,7 @@ def arguments(observation_window=None, tokenized_full_dataset_path="/data/tokeni
     )
     model_args = SimpleNamespace(tokenizer_name_or_path="/data/tokenizer")
     cehrgpt_args = SimpleNamespace(
-        tokenized_full_dataset_path=tokenized_full_dataset_path,
-        cut_at_visit_end=False,
+        tokenized_full_dataset_path=tokenized_full_dataset_path
     )
     return data_args, model_args, cehrgpt_args
 
