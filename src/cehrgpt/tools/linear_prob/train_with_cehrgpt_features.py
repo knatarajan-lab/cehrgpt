@@ -29,7 +29,7 @@ DEFAULT_SEED = 42
 DEFAULT_CV_FOLDS = 5
 # The feature set that weighs the local half against the global half (see train_feature_set)
 BLOCKWISE = "blockwise"
-# The feature set with the zero-shot score of the MOTOR head, whose L2 penalty is 1/10**2 of that of the embeddings
+# The feature set with the zero-shot score of the MOTOR head, and the default of --zero_shot_scale
 ZERO_SHOT = "zero_shot"
 ZERO_SHOT_SCALE = 10.0
 
@@ -451,7 +451,7 @@ def main(args):
         train_feature_set(
             args, ZERO_SHOT, None, data, features_data_dir, output_dir,
             {**block_columns, ZERO_SHOT: slice(num_features, num_features + 1)},
-            {**{block: block_scales for block in block_columns}, ZERO_SHOT: [ZERO_SHOT_SCALE]},
+            {**{block: block_scales for block in block_columns}, ZERO_SHOT: [getattr(args, "zero_shot_scale", ZERO_SHOT_SCALE)]},
         )
 
 
@@ -518,8 +518,15 @@ if __name__ == "__main__":
         metavar=("WINDOW", "CONCEPT"),
         help="Also train on the zero-shot score of the MOTOR head of --model_path next to the embeddings, written to "
         "logistic_zero_shot/: the window in days and the concepts of the outcome, e.g. 365 316866, as --outcome_window "
-        "and --outcome_concepts of zero_shot_motor_predictions. The score is hardly penalized, and the global and the "
-        "local features are each multiplied by one of --local_block_scales",
+        "and --outcome_concepts of zero_shot_motor_predictions. The score is hardly penalized "
+        "(--zero_shot_scale), and the global and the local features are each multiplied by one of --local_block_scales",
+    )
+    parser.add_argument(
+        "--zero_shot_scale",
+        type=float,
+        default=ZERO_SHOT_SCALE,
+        help="What the standardized zero-shot score is multiplied by: its L2 penalty is 1/scale**2 of that of an "
+        f"embedding with a scale of 1 (default: {ZERO_SHOT_SCALE})",
     )
     parser.add_argument("--model_path", help="The model that the features were extracted with, for --zero_shot_task")
     parser.add_argument("--tokenizer_path", help="Its tokenizer (default: --model_path)")

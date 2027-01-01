@@ -540,8 +540,10 @@ class EndToEndTest(unittest.TestCase):
         write_feature_info(root, 2 * N_EMBD, combined=True, global_is_last_hidden_state=False)
         train.main(SimpleNamespace(
             features_data_dir=root, output_dir=root, report_to="none", feature_sets=["global"], local_block_scales=[0.0],
-            zero_shot_task=["90", self.codes[1]], model_path=self.model_dir, tokenizer_path=None,
+            zero_shot_task=["90", self.codes[1]], zero_shot_scale=5.0, model_path=self.model_dir, tokenizer_path=None,
         ))
+        with open(root / "logistic_zero_shot" / "metrics.json") as f:
+            self.assertEqual(json.load(f)["zero_shot_scale"], 5.0)
         # by the head itself on the global half; with the embeddings at 0 the probe only rescales its logit
         frame = pd.read_parquet(root / "features_with_label" / "test_features").set_index("subject_id")
         head = torch.from_numpy(np.stack(frame["features"])[:, :N_EMBD])
