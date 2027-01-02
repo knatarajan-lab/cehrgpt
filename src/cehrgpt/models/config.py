@@ -167,6 +167,8 @@ class CEHRGPTConfig(PretrainedConfig):
         include_motor_time_to_event=True,
         freeze_cehrgpt_generation_model=False,
         linear_prob_n_layer=None,
+        motor_head_on_decoder=False,
+        motor_ancestor_tasks=False,
         motor_tte_vocab_size=None,
         motor_time_to_event_weight=1.0,
         motor_num_time_pieces=16,
@@ -177,6 +179,8 @@ class CEHRGPTConfig(PretrainedConfig):
         token_to_time_token_mapping: Dict[int, List] = None,
         use_pretrained_embeddings=False,
         n_pretrained_embeddings_layers=2,
+        tie_pretrained_embeddings=False,
+        tie_motor_task_embeddings=False,
         pretrained_embedding_dim=768,
         pretrained_token_ids: List[int] = None,
         next_token_prediction_loss_weight=1.0,
@@ -277,6 +281,11 @@ class CEHRGPTConfig(PretrainedConfig):
             and self.motor_tte_vocab_size > 0
         )
         self.linear_prob_n_layer = linear_prob_n_layer
+        # Ablation: put the MOTOR head on the decoder's final hidden state, next to the
+        # language-model head, instead of on a cross-attention (linear probe) stack
+        self.motor_head_on_decoder = motor_head_on_decoder
+        # Which of the tokenizer's MOTOR task lists the task head was trained on
+        self.motor_ancestor_tasks = motor_ancestor_tasks
         self.freeze_cehrgpt_generation_model = freeze_cehrgpt_generation_model
         if self.include_motor_time_to_event and not ve_token_id:
             raise RuntimeError(
@@ -334,6 +343,8 @@ class CEHRGPTConfig(PretrainedConfig):
         self.pretrained_embedding_dim = pretrained_embedding_dim
         self.pretrained_token_ids = pretrained_token_ids
         self.n_pretrained_embeddings_layers = n_pretrained_embeddings_layers
+        self.tie_pretrained_embeddings = tie_pretrained_embeddings
+        self.tie_motor_task_embeddings = tie_motor_task_embeddings
         # self.tie_word_embeddings = not use_pretrained_embeddings
 
         self.lab_token_penalty = lab_token_penalty
@@ -345,7 +356,9 @@ class CEHRGPTConfig(PretrainedConfig):
         # Class weights for fine-tuning
         self.class_weights = class_weights
 
-        kwargs["tie_word_embeddings"] = not use_pretrained_embeddings
+        kwargs["tie_word_embeddings"] = (
+            not use_pretrained_embeddings or tie_pretrained_embeddings
+        )
 
         super().__init__(bos_token_id=bos_token_id, eos_token_id=eos_token_id, **kwargs)
 

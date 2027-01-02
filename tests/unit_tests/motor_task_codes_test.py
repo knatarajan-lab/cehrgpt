@@ -8,6 +8,9 @@ from cehrgpt.tokenization.tokenization_statistics import (
     get_allowed_motor_codes,
 )
 
+from .motor_tte_statistics_test import ontology
+from .tokenization_lazy_loading_test import make_tokenizer
+
 DOMAINS = {
     "0": "Metadata",
     "201826": "Condition",
@@ -58,6 +61,14 @@ class MotorTaskCodesTest(unittest.TestCase):
     def test_other_codes_that_contain_a_zero_are_kept(self):
         codes = get_allowed_motor_codes(["10", "100", "0", "201826"], DATA_ARGS, None)
         self.assertEqual(codes, ["10", "100", "201826"])
+
+    def test_a_measurement_gives_no_event_to_the_tasks_above_it(self):
+        # the tasks of the tokenizer are A and B; A and the measurement LAB are both below B
+        tokenizer = make_tokenizer()
+        tokenizer._ontology = ontology({"A": {"B"}, "LAB": {"B"}})
+        tokenizer._ontology.concept_domain_map = {"A": "Procedure", "B": "Procedure", "LAB": "Measurement"}
+        self.assertEqual(sorted(tokenizer.get_motor_parents("A")), ["A", "B"])
+        self.assertEqual(tokenizer.get_motor_parents("LAB"), [])
 
 
 if __name__ == "__main__":

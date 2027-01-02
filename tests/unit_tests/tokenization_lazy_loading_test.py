@@ -3,6 +3,7 @@ import pickle
 import tempfile
 import unittest
 
+import numpy as np
 from datasets.fingerprint import Hasher
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -83,6 +84,7 @@ class TestLazyTokenizerLoading(unittest.TestCase):
         self.assertEqual(lazy.categorical_concept_ids, eager.categorical_concept_ids)
         self.assertEqual(lazy.normalize("3000963", "g/dL", 0.5), "BIN:0")
         self.assertEqual(lazy.normalize("3000963", "g/dL", 1.5), "BIN:1")
+        self.assertEqual(lazy.normalize("3000963", "g/dL", np.float32(1.5)), "BIN:1")
         self.assertEqual(lazy.normalize("3000963", "g/dL", 9.0), eager.normalize("3000963", "g/dL", 9.0))
         self.assertEqual(lazy._motor_time_to_event_codes, ["B", "A"])
         self.assertEqual(lazy._motor_code_to_id_mapping, {"A": 0, "B": 1})

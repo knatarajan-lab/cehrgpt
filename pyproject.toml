@@ -38,10 +38,14 @@ dependencies = [
     "lightgbm",
     "lifelines==0.30.0",
     "polars",
+    "sentence-transformers>=3.0",
     "tqdm",
 ]
 
 [tool.setuptools_scm]
+
+[tool.setuptools.package-data]
+"cehrgpt.data" = ["visit_rules/*.yaml"]
 
 [project.optional-dependencies]
 dev = [
