@@ -45,6 +45,8 @@ usage() {
     echo "                                 combined features (logistic_zero_shot/). One line per cohort: its name, the"
     echo "                                 window in days and the outcome concepts, e.g. HTN 365 316866; the cohorts"
     echo "                                 that are not in the file are trained without it"
+    echo "  --global_block_scales=LIST     With --zero_shot_tasks: the global features are tried at each of these scales"
+    echo "                                 (default: 0,0.25,0.5,1)"
     echo "  --add_random_token             Enable adding random token (disabled by default)"
     echo "  --disable_include_demographics Drop the demographic prompt when a patient is cut to the context"
     echo "                                 window (by default the prompt is kept)"
@@ -87,6 +89,7 @@ DISABLE_COMBINE_GLOBAL_LOCAL="false"
 FEATURE_SETS=""
 LOCAL_BLOCK_SCALES="0,0.25,0.5,1"
 ZERO_SHOT_TASKS=""
+GLOBAL_BLOCK_SCALES="0,0.25,0.5,1"
 SKIP_FEATURE_EXTRACTION="false"
 ADD_RANDOM_TOKEN="false"
 INCLUDE_DEMOGRAPHICS="true"
@@ -164,6 +167,9 @@ for arg in "$@"; do
             ;;
         --zero_shot_tasks=*)
             ZERO_SHOT_TASKS="${arg#*=}"
+            ;;
+        --global_block_scales=*)
+            GLOBAL_BLOCK_SCALES="${arg#*=}"
             ;;
         --add_random_token)
             ADD_RANDOM_TOKEN="true"
@@ -329,6 +335,7 @@ fi
 # The feature sets, as the words that train_with_cehrgpt_features takes
 FEATURE_SETS_ARGS=$(echo "$FEATURE_SETS" | tr ',' ' ')
 LOCAL_BLOCK_SCALES_ARGS=$(echo "$LOCAL_BLOCK_SCALES" | tr ',' ' ')
+GLOBAL_BLOCK_SCALES_ARGS=$(echo "$GLOBAL_BLOCK_SCALES" | tr ',' ' ')
 [ "$LOCAL_BLOCK_SCALES" = "none" ] && LOCAL_BLOCK_SCALES_ARGS=""
 for feature_set in $FEATURE_SETS_ARGS; do
     case "$feature_set" in
@@ -430,6 +437,7 @@ log "  --disable_combine_global_local=$DISABLE_COMBINE_GLOBAL_LOCAL"
 log "  --feature_sets=${FEATURE_SETS:-all}"
 log "  --local_block_scales=$LOCAL_BLOCK_SCALES"
 log "  --zero_shot_tasks=$ZERO_SHOT_TASKS"
+log "  --global_block_scales=$GLOBAL_BLOCK_SCALES"
 log "  --add_random_token=$ADD_RANDOM_TOKEN"
 log "  --include_demographics=$INCLUDE_DEMOGRAPHICS"
 log "  --preprocessing_batch_size=$PREPROCESSING_BATCH_SIZE"
@@ -633,7 +641,7 @@ while read -r cohort_name; do
     # Step 2: Model training
     BLOCKWISE_ARGS=""
     if required_result_dirs "$output_dir" | grep -q logistic_blockwise; then
-        BLOCKWISE_ARGS="--local_block_scales $LOCAL_BLOCK_SCALES_ARGS${ZERO_SHOT_TASK:+ --zero_shot_task$ZERO_SHOT_TASK}"
+        BLOCKWISE_ARGS="--local_block_scales $LOCAL_BLOCK_SCALES_ARGS${ZERO_SHOT_TASK:+ --zero_shot_task$ZERO_SHOT_TASK --global_block_scales $GLOBAL_BLOCK_SCALES_ARGS}"
     fi
     log "Starting model training for $cohort_name..."
     log "Command: python -u -m cehrgpt.tools.linear_prob.train_with_cehrgpt_features --features_data_dir $output_dir --output_dir $output_dir --report_to $REPORT_TO --model_path $MODEL_PATH --tokenizer_path $TOKENIZER_PATH --feature_sets ${FEATURE_SETS_ARGS:-all} $BLOCKWISE_ARGS"
