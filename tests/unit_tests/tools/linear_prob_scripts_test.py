@@ -302,9 +302,10 @@ class SkipFeatureExtractionTest(unittest.TestCase):
             (self.features(cohort) / "feature_info.json").write_text(json.dumps(info))
         tasks = self.root / "tasks.txt"
         tasks.write_text("HTN_old 30 9201 262\nHTN 365 316866\n")
-        self.run_script("--model_name=my_model", f"--zero_shot_tasks={tasks}", f"--model_path={self.root}")
+        self.run_script("--model_name=my_model", f"--zero_shot_tasks={tasks}", f"--model_path={self.root}",
+                        "--global_block_scales=0,0.5")
         training = {c.split(f"{self.out}/")[1].split("/")[0]: c for c in self.calls() if "train_with_cehrgpt" in c}
-        self.assertIn("--zero_shot_task 365 316866", training["HTN"])
+        self.assertIn("--zero_shot_task 365 316866 --global_block_scales 0 0.5", training["HTN"])
         self.assertIn("--zero_shot_task 30 9201 262", training["HTN_old"])
         self.assertNotIn("--zero_shot_task", training["ICU"])
 
